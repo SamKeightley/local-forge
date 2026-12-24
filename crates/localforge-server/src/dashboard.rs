@@ -1,0 +1,242 @@
+//! Local-only administration Web Dashboard (`127.0.0.1`) and REST/SSE control API.
+
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use futures_core::Stream;
+use localforge_core::{ApprovalDecision, PermissionTier};
+use serde::Deserialize;
+use serde_json::json;
+use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::BroadcastStream;
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+
+/// Builds the localhost-only administration Web Dashboard router.
+///
+/// Always bind this router strictly to `127.0.0.1` and never expose it through
+/// a public tunnel.
+pub fn build_dashboard_router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(index_page))
+        .route("/api/overview", get(api_overview))
+        .route("/api/repos", get(api_list_repos).post(api_add_repo))
+        .route(
+            "/api/repos/{name}",
+            patch(api_update_repo).delete(api_remove_repo),
+        )
+        .route("/api/audit", get(api_audit_recent))
+        .route("/api/events", get(api_audit_stream))
+        .route("/api/approvals", get(api_list_approvals))
+        .route("/api/approvals/{id}", post(api_resolve_approval))
+        .route("/api/auth/rotate-token", post(api_rotate_token))
+        .route("/api/auth/rotate-pairing", post(api_rotate_pairing))
+        .route("/api/oauth/clients/{client_id}", delete(api_revoke_client))
+        .route("/api/oauth/tokens/{token_id}", delete(api_revoke_token))
+        .route("/api/sessions/{session_id}", delete(api_terminate_session))
+        .with_state(state)
+}
+
+async fn index_page() -> Html<&'static str> {
+    Html(DASHBOARD_HTML)
+}
+
+async fn api_overview(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "public_url": state.public_url(),
+        "mcp_url": state.mcp_endpoint_url(),
+        "tunnel_kind": state.tunnel_kind(),
+        "bearer_token": state.auth.bearer_token(),
+        "pairing_code": state.auth.pairing_code(),
+        "tool_count": state.mcp.tool_count(),
+        "repos": state.registry.list_repos(),
+        "sessions": state.mcp.active_sessions(),
+        "oauth_clients": state.auth.list_clients(),
+        "oauth_tokens": state.auth.list_active_tokens(),
+        "pending_approvals": state.approvals.list_pending(),
+        "recent_audit": state.audit.recent(80),
+    }))
+}
+
+async fn api_list_repos(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.registry.list_repos())
+}
+
+#[derive(Debug, Deserialize)]
+struct AddRepoRequest {
+    name: String,
+    path: String,
+    #[serde(default)]
+    tier: PermissionTier,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn api_add_repo(State(state): State<AppState>, Json(req): Json<AddRepoRequest>) -> Response {
+    match state.registry.add_repo(
+        req.name.trim().to_owned(),
+        PathBuf::from(req.path.trim()),
+        req.tier,
+        req.description.filter(|s| !s.trim().is_empty()),
+    ) {
+        Ok(repo) => (StatusCode::CREATED, Json(repo)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateRepoRequest {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    tier: Option<PermissionTier>,
+    #[serde(default)]
+    protect_env_files: Option<bool>,
+    #[serde(default)]
+    require_approval: Option<bool>,
+}
+
+async fn api_update_repo(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateRepoRequest>,
+) -> Response {
+    match state.registry.update_repo(
+        &name,
+        req.enabled,
+        req.tier,
+        req.protect_env_files,
+        req.require_approval,
+    ) {
+        Ok(repo) => (StatusCode::OK, Json(repo)).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_remove_repo(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    match state.registry.remove_repo(&name) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_audit_recent(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.audit.recent(100))
+}
+
+async fn api_audit_stream(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let audit_stream = BroadcastStream::new(state.audit.subscribe()).filter_map(|item| {
+        item.ok().and_then(|event| {
+            serde_json::to_string(&event)
+                .ok()
+                .map(|payload| Ok(Event::default().event("audit").data(payload)))
+        })
+    });
+    let approval_stream = BroadcastStream::new(state.approvals.subscribe()).filter_map(|item| {
+        item.ok().and_then(|event| {
+            serde_json::to_string(&event)
+                .ok()
+                .map(|payload| Ok(Event::default().event("approval").data(payload)))
+        })
+    });
+
+    let merged = audit_stream.merge(approval_stream);
+    Sse::new(merged).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+async fn api_list_approvals(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.approvals.list_pending())
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveApprovalRequest {
+    decision: ApprovalDecision,
+}
+
+async fn api_resolve_approval(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ResolveApprovalRequest>,
+) -> StatusCode {
+    if state.approvals.resolve(id, req.decision) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn api_rotate_token(State(state): State<AppState>) -> Response {
+    let token = state.auth.rotate_bearer_token();
+    if let Err(err) = state.registry.set_bearer_token(token.clone()) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    Json(json!({ "bearer_token": token })).into_response()
+}
+
+async fn api_rotate_pairing(State(state): State<AppState>) -> impl IntoResponse {
+    let code = state.auth.rotate_pairing_code();
+    Json(json!({ "pairing_code": code }))
+}
+
+async fn api_revoke_client(
+    State(state): State<AppState>,
+    Path(client_id): Path<String>,
+) -> StatusCode {
+    if state.auth.revoke_client(&client_id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn api_revoke_token(State(state): State<AppState>, Path(token_id): Path<Uuid>) -> StatusCode {
+    if state.auth.revoke_token(token_id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn api_terminate_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> StatusCode {
+    if state.mcp.terminate_session(&session_id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}

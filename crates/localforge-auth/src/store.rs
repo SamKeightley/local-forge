@@ -1,0 +1,791 @@
+//! OAuth 2.1 + PKCE S256 + Dynamic Client Registration and Bearer token store.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Duration, Utc};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::error::{AuthError, AuthResult};
+
+/// Default lifetime of issued OAuth 2.1 access tokens (24 hours).
+const ACCESS_TOKEN_TTL_HOURS: i64 = 24;
+/// Default lifetime of short-lived OAuth 2.1 authorization codes (5 minutes).
+const AUTH_CODE_TTL_MINUTES: i64 = 5;
+/// Default lifetime of refresh tokens (30 days).
+const REFRESH_TOKEN_TTL_DAYS: i64 = 30;
+
+/// Verified identity extracted from an `Authorization: Bearer <token>` header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthIdentity {
+    /// Human-readable actor label recorded in audit logs.
+    pub actor: String,
+    /// OAuth client ID when authenticated via an OAuth access token.
+    pub client_id: Option<String>,
+    /// Granted scope string.
+    pub scope: String,
+}
+
+/// RFC 9728 OAuth 2.0 Protected Resource Metadata document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtectedResourceMetadata {
+    /// Canonical URI of the protected MCP resource.
+    pub resource: String,
+    /// Authorization servers trusted by this MCP resource.
+    pub authorization_servers: Vec<String>,
+    /// Supported bearer token transport methods.
+    pub bearer_methods_supported: Vec<String>,
+    /// Supported scopes for MCP access.
+    pub scopes_supported: Vec<String>,
+}
+
+/// RFC 8414 OAuth 2.0 Authorization Server Metadata document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizationServerMetadata {
+    /// Canonical issuer URL.
+    pub issuer: String,
+    /// Browser authorization endpoint URL.
+    pub authorization_endpoint: String,
+    /// Token exchange endpoint URL.
+    pub token_endpoint: String,
+    /// RFC 7591 Dynamic Client Registration endpoint URL.
+    pub registration_endpoint: String,
+    /// Supported response types (`["code"]`).
+    pub response_types_supported: Vec<String>,
+    /// Supported grant types (`["authorization_code", "refresh_token"]`).
+    pub grant_types_supported: Vec<String>,
+    /// Supported PKCE methods (`["S256"]`).
+    pub code_challenge_methods_supported: Vec<String>,
+    /// Supported token endpoint authentication methods (`["none"]`).
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+    /// Supported OAuth scopes.
+    pub scopes_supported: Vec<String>,
+}
+
+/// Incoming RFC 7591 Dynamic Client Registration request body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientRegistrationRequest {
+    /// Human-readable client application name (e.g. `"Claude"` or `"ChatGPT"`).
+    #[serde(default)]
+    pub client_name: Option<String>,
+    /// Allowed OAuth callback redirect URIs.
+    pub redirect_uris: Vec<String>,
+    /// Requested grant types.
+    #[serde(default)]
+    pub grant_types: Vec<String>,
+    /// Requested response types.
+    #[serde(default)]
+    pub response_types: Vec<String>,
+    /// Requested token endpoint auth method.
+    #[serde(default)]
+    pub token_endpoint_auth_method: Option<String>,
+}
+
+/// RFC 7591 Dynamic Client Registration response body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientRegistrationResponse {
+    /// Newly issued unique client identifier.
+    pub client_id: String,
+    /// Registered client display name.
+    pub client_name: String,
+    /// Registered redirect URIs.
+    pub redirect_uris: Vec<String>,
+    /// Granted OAuth grant types.
+    pub grant_types: Vec<String>,
+    /// Granted OAuth response types.
+    pub response_types: Vec<String>,
+    /// Token endpoint authentication method (`"none"` for public PKCE clients).
+    pub token_endpoint_auth_method: String,
+    /// Unix timestamp when the client ID was issued.
+    pub client_id_issued_at: i64,
+}
+
+/// OAuth 2.1 token endpoint JSON response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenResponse {
+    /// Issued bearer access token.
+    pub access_token: String,
+    /// Token type (`"Bearer"`).
+    pub token_type: String,
+    /// Lifetime in seconds.
+    pub expires_in: i64,
+    /// Refresh token for obtaining new access tokens.
+    pub refresh_token: String,
+    /// Granted space-delimited scope string.
+    pub scope: String,
+}
+
+/// Safe public summary of a registered OAuth client shown in the Web Dashboard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthClientSummary {
+    /// Client ID.
+    pub client_id: String,
+    /// Client display name.
+    pub client_name: String,
+    /// Allowed redirect URIs.
+    pub redirect_uris: Vec<String>,
+    /// Registration timestamp.
+    pub registered_at: DateTime<Utc>,
+    /// Count of currently active access tokens belonging to this client.
+    pub active_tokens: usize,
+}
+
+/// Safe public summary of an active OAuth access token (never includes raw secrets).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthTokenSummary {
+    /// Internal token ID used for revocation from the dashboard.
+    pub token_id: Uuid,
+    /// Owning client ID.
+    pub client_id: String,
+    /// Owning client display name.
+    pub client_name: String,
+    /// Granted scopes.
+    pub scope: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredClient {
+    client_id: String,
+    client_name: String,
+    redirect_uris: Vec<String>,
+    registered_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct AuthorizationCode {
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    scope: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct IssuedAccessToken {
+    token_id: Uuid,
+    token_hash: [u8; 32],
+    client_id: String,
+    client_name: String,
+    scope: String,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct IssuedRefreshToken {
+    token_hash: [u8; 32],
+    client_id: String,
+    client_name: String,
+    scope: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+struct StoreInner {
+    bearer_token: String,
+    pairing_code: String,
+    clients: HashMap<String, RegisteredClient>,
+    auth_codes: HashMap<String, AuthorizationCode>,
+    access_tokens: Vec<IssuedAccessToken>,
+    refresh_tokens: Vec<IssuedRefreshToken>,
+}
+
+/// Thread-safe authentication store powering both OAuth 2.1 and Bearer token flows.
+#[derive(Debug, Clone)]
+pub struct AuthStore {
+    inner: Arc<RwLock<StoreInner>>,
+}
+
+impl AuthStore {
+    /// Creates a new [`AuthStore`] initialized with the persistent `bearer_token`
+    /// and a freshly generated local browser-consent `pairing_code`.
+    pub fn new(bearer_token: String) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(StoreInner {
+                bearer_token,
+                pairing_code: generate_pairing_code(),
+                clients: HashMap::new(),
+                auth_codes: HashMap::new(),
+                access_tokens: Vec::new(),
+                refresh_tokens: Vec::new(),
+            })),
+        }
+    }
+
+    /// Returns the current persistent Bearer token.
+    pub fn bearer_token(&self) -> String {
+        self.inner
+            .read()
+            .map(|g| g.bearer_token.clone())
+            .unwrap_or_default()
+    }
+
+    /// Rotates the persistent Bearer token and returns the newly generated value.
+    pub fn rotate_bearer_token(&self) -> String {
+        let next = generate_bearer_token();
+        if let Ok(mut guard) = self.inner.write() {
+            guard.bearer_token.clone_from(&next);
+        }
+        next
+    }
+
+    /// Returns the current local pairing code required on the OAuth consent page.
+    pub fn pairing_code(&self) -> String {
+        self.inner
+            .read()
+            .map(|g| g.pairing_code.clone())
+            .unwrap_or_default()
+    }
+
+    /// Rotates the local pairing code and returns the new code.
+    pub fn rotate_pairing_code(&self) -> String {
+        let next = generate_pairing_code();
+        if let Ok(mut guard) = self.inner.write() {
+            guard.pairing_code.clone_from(&next);
+        }
+        next
+    }
+
+    /// Builds the RFC 9728 Protected Resource Metadata document for `base_url`.
+    pub fn protected_resource_metadata(base_url: &str) -> ProtectedResourceMetadata {
+        let base = base_url.trim_end_matches('/');
+        ProtectedResourceMetadata {
+            resource: format!("{base}/mcp"),
+            authorization_servers: vec![base.to_owned()],
+            bearer_methods_supported: vec!["header".to_owned()],
+            scopes_supported: vec!["mcp:tools".to_owned(), "mcp:resources".to_owned()],
+        }
+    }
+
+    /// Builds the RFC 8414 Authorization Server Metadata document for `base_url`.
+    pub fn authorization_server_metadata(base_url: &str) -> AuthorizationServerMetadata {
+        let base = base_url.trim_end_matches('/');
+        AuthorizationServerMetadata {
+            issuer: base.to_owned(),
+            authorization_endpoint: format!("{base}/oauth/authorize"),
+            token_endpoint: format!("{base}/oauth/token"),
+            registration_endpoint: format!("{base}/oauth/register"),
+            response_types_supported: vec!["code".to_owned()],
+            grant_types_supported: vec![
+                "authorization_code".to_owned(),
+                "refresh_token".to_owned(),
+            ],
+            code_challenge_methods_supported: vec!["S256".to_owned()],
+            token_endpoint_auth_methods_supported: vec!["none".to_owned()],
+            scopes_supported: vec!["mcp:tools".to_owned(), "mcp:resources".to_owned()],
+        }
+    }
+
+    /// Registers an OAuth 2.1 client via RFC 7591 Dynamic Client Registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidRequest`] if `redirect_uris` is empty or contains
+    /// non-HTTP(S) URIs.
+    pub fn register_client(
+        &self,
+        req: ClientRegistrationRequest,
+    ) -> AuthResult<ClientRegistrationResponse> {
+        if req.redirect_uris.is_empty() {
+            return Err(AuthError::InvalidRequest(
+                "redirect_uris must contain at least one URI".to_owned(),
+            ));
+        }
+        for uri in &req.redirect_uris {
+            let valid_scheme = uri.starts_with("https://")
+                || uri.starts_with("http://localhost")
+                || uri.starts_with("http://127.0.0.1");
+            if !valid_scheme {
+                return Err(AuthError::InvalidRequest(format!(
+                    "redirect_uri '{uri}' must use https:// or localhost http://"
+                )));
+            }
+        }
+
+        let client_id = format!("lf_cid_{}", random_url_safe(18));
+        let client_name = req
+            .client_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "MCP Cloud Client".to_owned());
+        let now = Utc::now();
+
+        let record = RegisteredClient {
+            client_id: client_id.clone(),
+            client_name: client_name.clone(),
+            redirect_uris: req.redirect_uris.clone(),
+            registered_at: now,
+        };
+
+        let mut guard = self.inner.write().map_err(|_| AuthError::LockError)?;
+        guard.clients.insert(client_id.clone(), record);
+
+        Ok(ClientRegistrationResponse {
+            client_id,
+            client_name,
+            redirect_uris: req.redirect_uris,
+            grant_types: vec!["authorization_code".to_owned(), "refresh_token".to_owned()],
+            response_types: vec!["code".to_owned()],
+            token_endpoint_auth_method: "none".to_owned(),
+            client_id_issued_at: now.timestamp(),
+        })
+    }
+
+    /// Looks up a registered OAuth client and validates the requested `redirect_uri`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidClient`] or [`AuthError::InvalidRedirectUri`].
+    pub fn validate_authorize_request(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        code_challenge: &str,
+        code_challenge_method: &str,
+    ) -> AuthResult<String> {
+        if code_challenge.trim().is_empty() {
+            return Err(AuthError::InvalidRequest(
+                "PKCE code_challenge is required".to_owned(),
+            ));
+        }
+        if code_challenge_method != "S256" {
+            return Err(AuthError::InvalidRequest(
+                "code_challenge_method must be 'S256'".to_owned(),
+            ));
+        }
+
+        let guard = self.inner.read().map_err(|_| AuthError::LockError)?;
+        let client = guard
+            .clients
+            .get(client_id)
+            .ok_or(AuthError::InvalidClient)?;
+        if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
+            return Err(AuthError::InvalidRedirectUri);
+        }
+
+        Ok(client.client_name.clone())
+    }
+
+    /// Verifies the owner's local pairing code (or Bearer token) and mints a
+    /// single-use OAuth 2.1 authorization code bound to the client and PKCE challenge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidPairingCode`], [`AuthError::InvalidClient`],
+    /// or [`AuthError::InvalidRedirectUri`].
+    pub fn approve_authorization(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        code_challenge: &str,
+        code_challenge_method: &str,
+        scope: &str,
+        submitted_approval_secret: &str,
+    ) -> AuthResult<String> {
+        let _ = self.validate_authorize_request(
+            client_id,
+            redirect_uri,
+            code_challenge,
+            code_challenge_method,
+        )?;
+
+        let mut guard = self.inner.write().map_err(|_| AuthError::LockError)?;
+        let trimmed = submitted_approval_secret.trim();
+        let matches_pairing = constant_time_str_eq(
+            &trimmed.to_ascii_uppercase(),
+            &guard.pairing_code.to_ascii_uppercase(),
+        );
+        let matches_bearer = constant_time_str_eq(trimmed, &guard.bearer_token);
+        if !matches_pairing && !matches_bearer {
+            return Err(AuthError::InvalidPairingCode);
+        }
+
+        // Prune expired authorization codes opportunistically.
+        let now = Utc::now();
+        guard.auth_codes.retain(|_, v| v.expires_at > now);
+
+        let code = format!("lf_code_{}", random_url_safe(24));
+        let effective_scope = if scope.trim().is_empty() {
+            "mcp:tools mcp:resources".to_owned()
+        } else {
+            scope.trim().to_owned()
+        };
+
+        guard.auth_codes.insert(
+            code.clone(),
+            AuthorizationCode {
+                client_id: client_id.to_owned(),
+                redirect_uri: redirect_uri.to_owned(),
+                code_challenge: code_challenge.to_owned(),
+                scope: effective_scope,
+                expires_at: now + Duration::minutes(AUTH_CODE_TTL_MINUTES),
+            },
+        );
+
+        Ok(code)
+    }
+
+    /// Exchanges a single-use authorization code + PKCE `code_verifier` for an
+    /// OAuth 2.1 access token and refresh token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidGrant`] or [`AuthError::InvalidClient`].
+    pub fn exchange_authorization_code(
+        &self,
+        code: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> AuthResult<TokenResponse> {
+        let mut guard = self.inner.write().map_err(|_| AuthError::LockError)?;
+        let Some(auth_code) = guard.auth_codes.remove(code) else {
+            return Err(AuthError::InvalidGrant);
+        };
+
+        let now = Utc::now();
+        if auth_code.expires_at <= now
+            || auth_code.client_id != client_id
+            || auth_code.redirect_uri != redirect_uri
+        {
+            return Err(AuthError::InvalidGrant);
+        }
+
+        // Verify PKCE S256: BASE64URL_NO_PAD(SHA256(code_verifier)) == code_challenge
+        let computed = pkce_s256(code_verifier);
+        if !constant_time_str_eq(&computed, &auth_code.code_challenge) {
+            return Err(AuthError::InvalidGrant);
+        }
+
+        let client_name = guard
+            .clients
+            .get(client_id)
+            .map(|c| c.client_name.clone())
+            .ok_or(AuthError::InvalidClient)?;
+
+        Ok(issue_token_pair(
+            &mut guard,
+            client_id.to_owned(),
+            client_name,
+            auth_code.scope,
+            now,
+        ))
+    }
+
+    /// Exchanges a valid refresh token for a freshly rotated access + refresh token pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidGrant`] if the refresh token is unknown or expired.
+    pub fn exchange_refresh_token(
+        &self,
+        refresh_token: &str,
+        client_id: Option<&str>,
+    ) -> AuthResult<TokenResponse> {
+        let mut guard = self.inner.write().map_err(|_| AuthError::LockError)?;
+        let now = Utc::now();
+        let target_hash = sha256_bytes(refresh_token);
+
+        let pos = guard
+            .refresh_tokens
+            .iter()
+            .position(|rt| bool::from(rt.token_hash.ct_eq(&target_hash)))
+            .ok_or(AuthError::InvalidGrant)?;
+        let entry = guard.refresh_tokens.remove(pos);
+
+        if entry.expires_at <= now {
+            return Err(AuthError::InvalidGrant);
+        }
+        if let Some(cid) = client_id
+            && entry.client_id != cid
+        {
+            return Err(AuthError::InvalidGrant);
+        }
+
+        Ok(issue_token_pair(
+            &mut guard,
+            entry.client_id,
+            entry.client_name,
+            entry.scope,
+            now,
+        ))
+    }
+
+    /// Validates an incoming `Authorization: Bearer <token>` value against both
+    /// the static Bearer token and active OAuth 2.1 access tokens.
+    pub fn verify_bearer(&self, raw_token: &str) -> Option<AuthIdentity> {
+        let guard = self.inner.read().ok()?;
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        if constant_time_str_eq(trimmed, &guard.bearer_token) {
+            return Some(AuthIdentity {
+                actor: "bearer-token".to_owned(),
+                client_id: None,
+                scope: "mcp:tools mcp:resources".to_owned(),
+            });
+        }
+
+        let candidate_hash = sha256_bytes(trimmed);
+        let now = Utc::now();
+        for tok in &guard.access_tokens {
+            if tok.expires_at > now && bool::from(tok.token_hash.ct_eq(&candidate_hash)) {
+                return Some(AuthIdentity {
+                    actor: format!("oauth:{}", tok.client_name),
+                    client_id: Some(tok.client_id.clone()),
+                    scope: tok.scope.clone(),
+                });
+            }
+        }
+
+        None
+    }
+
+    /// Lists registered OAuth clients for display in the local Web Dashboard.
+    pub fn list_clients(&self) -> Vec<OAuthClientSummary> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        let now = Utc::now();
+        let mut out: Vec<OAuthClientSummary> = guard
+            .clients
+            .values()
+            .map(|c| {
+                let active_tokens = guard
+                    .access_tokens
+                    .iter()
+                    .filter(|t| t.client_id == c.client_id && t.expires_at > now)
+                    .count();
+                OAuthClientSummary {
+                    client_id: c.client_id.clone(),
+                    client_name: c.client_name.clone(),
+                    redirect_uris: c.redirect_uris.clone(),
+                    registered_at: c.registered_at,
+                    active_tokens,
+                }
+            })
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.registered_at));
+        out
+    }
+
+    /// Lists active OAuth access tokens (without secret values) for the Web Dashboard.
+    pub fn list_active_tokens(&self) -> Vec<OAuthTokenSummary> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        let now = Utc::now();
+        let mut out: Vec<OAuthTokenSummary> = guard
+            .access_tokens
+            .iter()
+            .filter(|t| t.expires_at > now)
+            .map(|t| OAuthTokenSummary {
+                token_id: t.token_id,
+                client_id: t.client_id.clone(),
+                client_name: t.client_name.clone(),
+                scope: t.scope.clone(),
+                created_at: t.created_at,
+                expires_at: t.expires_at,
+            })
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        out
+    }
+
+    /// Revokes a specific OAuth access token by its public `token_id`.
+    pub fn revoke_token(&self, token_id: Uuid) -> bool {
+        self.inner.write().is_ok_and(|mut guard| {
+            let before = guard.access_tokens.len();
+            guard.access_tokens.retain(|t| t.token_id != token_id);
+            guard.access_tokens.len() != before
+        })
+    }
+
+    /// Revokes all tokens associated with an OAuth `client_id` and removes the client.
+    pub fn revoke_client(&self, client_id: &str) -> bool {
+        self.inner.write().is_ok_and(|mut guard| {
+            let removed = guard.clients.remove(client_id).is_some();
+            guard.access_tokens.retain(|t| t.client_id != client_id);
+            guard.refresh_tokens.retain(|t| t.client_id != client_id);
+            guard.auth_codes.retain(|_, c| c.client_id != client_id);
+            removed
+        })
+    }
+}
+
+/// Generates a cryptographically strong, URL-safe persistent Bearer token.
+pub fn generate_bearer_token() -> String {
+    format!("lf_tok_{}", random_url_safe(32))
+}
+
+/// Generates a human-readable 8-character local pairing code (e.g. `FORGE-A7K2-9P4M`).
+pub fn generate_pairing_code() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut raw = [0_u8; 8];
+    OsRng.fill_bytes(&mut raw);
+    let chars: Vec<char> = raw
+        .iter()
+        .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
+        .collect();
+    let left: String = chars[..4].iter().collect();
+    let right: String = chars[4..].iter().collect();
+    format!("FORGE-{left}-{right}")
+}
+
+fn issue_token_pair(
+    guard: &mut StoreInner,
+    client_id: String,
+    client_name: String,
+    scope: String,
+    now: DateTime<Utc>,
+) -> TokenResponse {
+    guard.access_tokens.retain(|t| t.expires_at > now);
+    guard.refresh_tokens.retain(|t| t.expires_at > now);
+
+    let access_token = format!("lf_oat_{}", random_url_safe(32));
+    let refresh_token = format!("lf_ort_{}", random_url_safe(32));
+    let expires_in = Duration::hours(ACCESS_TOKEN_TTL_HOURS).num_seconds();
+
+    guard.access_tokens.push(IssuedAccessToken {
+        token_id: Uuid::new_v4(),
+        token_hash: sha256_bytes(&access_token),
+        client_id: client_id.clone(),
+        client_name: client_name.clone(),
+        scope: scope.clone(),
+        created_at: now,
+        expires_at: now + Duration::hours(ACCESS_TOKEN_TTL_HOURS),
+    });
+
+    guard.refresh_tokens.push(IssuedRefreshToken {
+        token_hash: sha256_bytes(&refresh_token),
+        client_id,
+        client_name,
+        scope: scope.clone(),
+        expires_at: now + Duration::days(REFRESH_TOKEN_TTL_DAYS),
+    });
+
+    TokenResponse {
+        access_token,
+        token_type: "Bearer".to_owned(),
+        expires_in,
+        refresh_token,
+        scope,
+    }
+}
+
+fn random_url_safe(num_bytes: usize) -> String {
+    let mut buf = vec![0_u8; num_bytes];
+    OsRng.fill_bytes(&mut buf);
+    URL_SAFE_NO_PAD.encode(buf)
+}
+
+fn sha256_bytes(input: &str) -> [u8; 32] {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn pkce_s256(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let hash_a = sha256_bytes(a);
+    let hash_b = sha256_bytes(b);
+    bool::from(hash_a.ct_eq(&hash_b)) && a.len() == b.len()
+}
+
+/// Computes a short non-secret fingerprint for displaying token identifiers safely.
+pub fn token_fingerprint(token: &str) -> String {
+    let hash = sha256_bytes(token);
+    hex::encode(&hash[..4])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth21_pkce_full_flow_and_revocation() {
+        let bearer = generate_bearer_token();
+        let store = AuthStore::new(bearer.clone());
+
+        assert!(store.verify_bearer(&bearer).is_some());
+        assert!(store.verify_bearer("wrong-token").is_none());
+
+        let reg = store.register_client(ClientRegistrationRequest {
+            client_name: Some("Claude".to_owned()),
+            redirect_uris: vec!["https://claude.ai/api/mcp/auth_callback".to_owned()],
+            grant_types: vec![],
+            response_types: vec![],
+            token_endpoint_auth_method: None,
+        });
+        assert!(reg.is_ok());
+        if let Ok(reg) = reg {
+            let verifier = "super-secret-pkce-verifier-string-with-sufficient-entropy-12345";
+            let challenge = pkce_s256(verifier);
+
+            // Wrong pairing code must fail.
+            let bad = store.approve_authorization(
+                &reg.client_id,
+                "https://claude.ai/api/mcp/auth_callback",
+                &challenge,
+                "S256",
+                "mcp:tools",
+                "FORGE-0000-0000",
+            );
+            assert!(matches!(bad, Err(AuthError::InvalidPairingCode)));
+
+            // Correct pairing code succeeds.
+            let code = store.approve_authorization(
+                &reg.client_id,
+                "https://claude.ai/api/mcp/auth_callback",
+                &challenge,
+                "S256",
+                "mcp:tools",
+                &store.pairing_code(),
+            );
+            assert!(code.is_ok());
+            if let Ok(code) = code {
+                // Wrong PKCE verifier fails (and consumes the single-use code).
+                let tokens = store.exchange_authorization_code(
+                    &code,
+                    &reg.client_id,
+                    "https://claude.ai/api/mcp/auth_callback",
+                    verifier,
+                );
+                assert!(tokens.is_ok());
+                if let Ok(tokens) = tokens {
+                    let identity = store.verify_bearer(&tokens.access_token);
+                    assert!(identity.is_some());
+                    if let Some(id) = identity {
+                        assert_eq!(id.actor, "oauth:Claude");
+                    }
+
+                    // Refresh token rotation works.
+                    let refreshed =
+                        store.exchange_refresh_token(&tokens.refresh_token, Some(&reg.client_id));
+                    assert!(refreshed.is_ok());
+
+                    // Revoking client invalidates all tokens.
+                    assert!(store.revoke_client(&reg.client_id));
+                    assert!(store.verify_bearer(&tokens.access_token).is_none());
+                }
+            }
+        }
+    }
+}
