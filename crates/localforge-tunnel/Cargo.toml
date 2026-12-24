@@ -1,0 +1,22 @@
+[package]
+name = "localforge-tunnel"
+description = "Pluggable HTTPS tunnel providers (Cloudflare Quick & Named Tunnels, Tailscale Funnel, and Direct/BYO) for LocalForge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+localforge-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

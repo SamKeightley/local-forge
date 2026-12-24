@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/localforge-core",
+    "crates/localforge-mcp",
+    "crates/localforge-auth",
+    "crates/localforge-tools",
+    "crates/localforge-tunnel",
+    "crates/localforge-server",
+    "crates/localforge-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/localforge/localforge"
+keywords = ["mcp", "ai", "agent", "git", "github"]
+categories = ["command-line-utilities", "development-tools", "web-programming"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "warn"
+unimplemented = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+must_use_candidate = "allow"
+significant_drop_tightening = "allow"
+
+[workspace.dependencies]
+localforge-core = { path = "crates/localforge-core" }
+localforge-mcp = { path = "crates/localforge-mcp" }
+localforge-auth = { path = "crates/localforge-auth" }
+localforge-tools = { path = "crates/localforge-tools" }
+localforge-tunnel = { path = "crates/localforge-tunnel" }
+localforge-server = { path = "crates/localforge-server" }
+
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6"
+futures-core = "0.3"
+hex = "0.4"
+ignore = "0.4"
+rand = "0.8"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+similar = "2.7"
+subtle = "2.6"
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.16", features = ["serde", "v4"] }
