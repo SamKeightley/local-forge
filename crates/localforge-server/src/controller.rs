@@ -12,7 +12,8 @@ use localforge_core::{
 };
 use localforge_mcp::{McpServer, SessionInfo};
 use localforge_tools::build_mcp_server;
-use localforge_tunnel::{ActiveTunnel, start_tunnel};
+use localforge_tunnel::{ActiveTunnel, find_existing_cloudflared, start_tunnel};
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
@@ -48,6 +49,19 @@ pub struct ToolCheck {
     pub purpose: String,
 }
 
+/// End-to-end probe result verifying the live MCP URL (including HTTPS tunnels).
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    /// Whether `initialize` and `tools/list` succeeded over HTTP(S).
+    pub ok: bool,
+    /// Round-trip latency in milliseconds.
+    pub latency_ms: u64,
+    /// Number of tools reported by the remote endpoint.
+    pub tool_count: usize,
+    /// Human-readable summary or error message.
+    pub detail: String,
+}
+
 /// Immutable point-in-time snapshot rendered by the egui Desktop app and Rust TUI.
 #[derive(Debug, Clone)]
 pub struct BridgeSnapshot {
@@ -65,6 +79,10 @@ pub struct BridgeSnapshot {
     pub bearer_token: String,
     /// Current OAuth browser-consent pairing code.
     pub pairing_code: String,
+    /// Built-in static OAuth Client ID for connector UIs that do not use DCR.
+    pub manual_client_id: String,
+    /// Built-in static OAuth Client Secret for connector UIs that do not use DCR.
+    pub manual_client_secret: String,
     /// Number of registered MCP tools.
     pub tool_count: usize,
     /// Path to `config.toml`.
@@ -303,6 +321,7 @@ impl BridgeController {
 
         let config = self.registry.config_snapshot();
         let tunnel_kind = active_tunnel_kind.unwrap_or(config.tunnel.kind);
+        let (manual_client_id, manual_client_secret) = self.auth.manual_oauth_credentials();
 
         BridgeSnapshot {
             phase,
@@ -312,6 +331,8 @@ impl BridgeController {
             tunnel_kind,
             bearer_token: self.auth.bearer_token(),
             pairing_code: self.auth.pairing_code(),
+            manual_client_id,
+            manual_client_secret,
             tool_count: self.mcp.tool_count(),
             config_path: self.config_path.clone(),
             repos: config.repositories.clone(),
@@ -443,18 +464,13 @@ pub async fn run_toolchain_doctor() -> Vec<ToolCheck> {
             "Required for GitHub PR, Issue & Actions tools",
         ),
         (
-            "cloudflared",
-            vec!["--version"],
-            "Zero-account Cloudflare Quick & Named Tunnels",
-        ),
-        (
             "tailscale",
             vec!["version"],
-            "Permanent *.ts.net URLs via Tailscale Funnel",
+            "Optional for permanent *.ts.net URLs via Tailscale Funnel",
         ),
     ];
 
-    let mut results = Vec::with_capacity(specs.len() + 1);
+    let mut results = Vec::with_capacity(specs.len() + 2);
     for (bin, args, purpose) in specs {
         let out = tokio::process::Command::new(bin).args(&args).output().await;
         match out {
@@ -481,6 +497,43 @@ pub async fn run_toolchain_doctor() -> Vec<ToolCheck> {
         }
     }
 
+    // Check both PATH and LocalForge's auto-managed cloudflared binary cache.
+    if let Some(cf_bin) = find_existing_cloudflared(None).await {
+        let out = tokio::process::Command::new(&cf_bin)
+            .arg("--version")
+            .output()
+            .await;
+        let detail = out.ok().filter(|o| o.status.success()).map_or_else(
+            || cf_bin.display().to_string(),
+            |o| {
+                let ver = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("installed")
+                    .trim()
+                    .to_owned();
+                if cf_bin.components().count() > 1 {
+                    format!("{ver} (auto-managed)")
+                } else {
+                    ver
+                }
+            },
+        );
+        results.push(ToolCheck {
+            name: "cloudflared".to_owned(),
+            installed: true,
+            detail,
+            purpose: "Zero-account Cloudflare Quick & Named Tunnels".to_owned(),
+        });
+    } else {
+        results.push(ToolCheck {
+            name: "cloudflared".to_owned(),
+            installed: false,
+            detail: "will auto-download on bridge start".to_owned(),
+            purpose: "Zero-account Cloudflare Quick & Named Tunnels".to_owned(),
+        });
+    }
+
     let gh_auth = tokio::process::Command::new("gh")
         .args(["auth", "status"])
         .output()
@@ -498,4 +551,117 @@ pub async fn run_toolchain_doctor() -> Vec<ToolCheck> {
     });
 
     results
+}
+
+/// Sends a real authenticated `initialize` + `tools/list` round-trip to `mcp_url`
+/// to verify end-to-end reachability (including through public HTTPS tunnels).
+#[allow(clippy::too_many_lines)]
+pub async fn probe_mcp_endpoint(mcp_url: &str, bearer_token: &str) -> ProbeResult {
+    let started = std::time::Instant::now();
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return ProbeResult {
+                ok: false,
+                latency_ms: 0,
+                tool_count: 0,
+                detail: format!("HTTP client error: {err}"),
+            };
+        }
+    };
+
+    let init_resp = client
+        .post(mcp_url)
+        .bearer_auth(bearer_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "clientInfo": { "name": "localforge-self-test", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }))
+        .send()
+        .await;
+
+    let session_id = match init_resp {
+        Ok(resp) if resp.status().is_success() => resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+        Ok(resp) => {
+            return ProbeResult {
+                ok: false,
+                latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                tool_count: 0,
+                detail: format!("initialize returned HTTP {}", resp.status()),
+            };
+        }
+        Err(err) => {
+            return ProbeResult {
+                ok: false,
+                latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                tool_count: 0,
+                detail: format!("unreachable: {err}"),
+            };
+        }
+    };
+
+    let mut list_req = client.post(mcp_url).bearer_auth(bearer_token).json(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list"
+    }));
+    if let Some(sid) = &session_id {
+        list_req = list_req.header("mcp-session-id", sid);
+    }
+
+    let list_resp = list_req.send().await;
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    match list_resp {
+        Ok(resp) if resp.status().is_success() => {
+            let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+            let tool_count = body
+                .pointer("/result/tools")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            if let Some(sid) = session_id {
+                let _ = client
+                    .delete(mcp_url)
+                    .bearer_auth(bearer_token)
+                    .header("mcp-session-id", sid)
+                    .send()
+                    .await;
+            }
+            let via = if mcp_url.starts_with("https://") {
+                "public HTTPS tunnel"
+            } else {
+                "local HTTP"
+            };
+            ProbeResult {
+                ok: true,
+                latency_ms,
+                tool_count,
+                detail: format!("Verified via {via} · {tool_count} tools · {latency_ms}ms"),
+            }
+        }
+        Ok(resp) => ProbeResult {
+            ok: false,
+            latency_ms,
+            tool_count: 0,
+            detail: format!("tools/list returned HTTP {}", resp.status()),
+        },
+        Err(err) => ProbeResult {
+            ok: false,
+            latency_ms,
+            tool_count: 0,
+            detail: format!("tools/list failed: {err}"),
+        },
+    }
 }

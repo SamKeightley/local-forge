@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
 use localforge_core::{AuditOutcome, PermissionTier, TunnelConfig, TunnelKind};
 use localforge_server::{
-    BridgeController, BridgePhase, BridgeSnapshot, ToolCheck, run_toolchain_doctor,
+    BridgeController, BridgePhase, BridgeSnapshot, ProbeResult, ToolCheck, probe_mcp_endpoint,
+    run_toolchain_doctor,
 };
 use localforge_ui::{
     Palette, ThemeMode, Tone, apply_theme, danger_button, nav_item, primary_button,
@@ -31,6 +32,17 @@ pub enum NavTab {
     Clients,
     /// Tunnel, server ports, theme, and local toolchain doctor.
     Settings,
+}
+
+/// Quick-Connect tab shown on the Overview screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectTab {
+    /// Cloud web chat connectors (Claude, `ChatGPT`, Gemini custom connectors via OAuth 2.1).
+    WebChat,
+    /// Gemini CLI / IDE HTTP JSON config.
+    CliHttp,
+    /// Local stdio JSON config (zero ports).
+    Stdio,
 }
 
 /// Filter applied to the live activity log.
@@ -121,6 +133,12 @@ pub struct LocalForgeApp {
     pub audit_search: String,
     /// Draft inputs for Settings.
     pub settings: SettingsDraft,
+    /// Active Quick Connect sub-tab on Overview.
+    pub connect_tab: ConnectTab,
+    /// Whether manual OAuth Client ID & Secret are expanded.
+    pub show_manual_oauth: bool,
+    /// Latest live end-to-end MCP endpoint probe result.
+    pub probe_result: Arc<Mutex<Option<ProbeResult>>>,
     /// Cached toolchain doctor checks populated asynchronously.
     pub doctor_results: Arc<Mutex<Vec<ToolCheck>>>,
     /// Currently visible toast message.
@@ -189,6 +207,9 @@ impl LocalForgeApp {
             audit_filter: AuditFilter::All,
             audit_search: String::new(),
             settings,
+            connect_tab: ConnectTab::WebChat,
+            show_manual_oauth: false,
+            probe_result: Arc::new(Mutex::new(None)),
             doctor_results,
             toast: None,
         })
@@ -219,6 +240,19 @@ impl LocalForgeApp {
         let repaint = ctx.clone();
         self.runtime.spawn(async move {
             ctrl.stop().await;
+            repaint.request_repaint();
+        });
+    }
+
+    /// Runs a live end-to-end `initialize` + `tools/list` probe against the active MCP URL.
+    pub fn run_probe(&self, ctx: &egui::Context, mcp_url: String, bearer_token: String) {
+        let target = Arc::clone(&self.probe_result);
+        let repaint = ctx.clone();
+        self.runtime.spawn(async move {
+            let result = probe_mcp_endpoint(&mcp_url, &bearer_token).await;
+            if let Ok(mut guard) = target.lock() {
+                *guard = Some(result);
+            }
             repaint.request_repaint();
         });
     }

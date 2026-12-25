@@ -195,6 +195,10 @@ struct IssuedRefreshToken {
 struct StoreInner {
     bearer_token: String,
     pairing_code: String,
+    /// Built-in static OAuth client ID for connector UIs that do not use DCR.
+    manual_client_id: String,
+    /// Built-in static OAuth client secret for manual confidential connector UIs.
+    manual_client_secret: String,
     clients: HashMap<String, RegisteredClient>,
     auth_codes: HashMap<String, AuthorizationCode>,
     access_tokens: Vec<IssuedAccessToken>,
@@ -208,19 +212,32 @@ pub struct AuthStore {
 }
 
 impl AuthStore {
-    /// Creates a new [`AuthStore`] initialized with the persistent `bearer_token`
-    /// and a freshly generated local browser-consent `pairing_code`.
+    /// Creates a new [`AuthStore`] initialized with the persistent `bearer_token`,
+    /// a freshly generated local browser-consent `pairing_code`, and a built-in
+    /// manual OAuth client for UIs that ask for Client ID + Secret instead of DCR.
     pub fn new(bearer_token: String) -> Self {
+        let manual_client_secret = format!("lf_sec_{}", random_url_safe(24));
         Self {
             inner: Arc::new(RwLock::new(StoreInner {
                 bearer_token,
                 pairing_code: generate_pairing_code(),
+                manual_client_id: "localforge-client".to_owned(),
+                manual_client_secret,
                 clients: HashMap::new(),
                 auth_codes: HashMap::new(),
                 access_tokens: Vec::new(),
                 refresh_tokens: Vec::new(),
             })),
         }
+    }
+
+    /// Returns `(client_id, client_secret)` for connector UIs that require manual
+    /// OAuth credentials instead of automatic Dynamic Client Registration (RFC 7591).
+    pub fn manual_oauth_credentials(&self) -> (String, String) {
+        self.inner.read().map_or_else(
+            |_| ("localforge-client".to_owned(), String::new()),
+            |g| (g.manual_client_id.clone(), g.manual_client_secret.clone()),
+        )
     }
 
     /// Returns the current persistent Bearer token.
@@ -282,7 +299,11 @@ impl AuthStore {
                 "refresh_token".to_owned(),
             ],
             code_challenge_methods_supported: vec!["S256".to_owned()],
-            token_endpoint_auth_methods_supported: vec!["none".to_owned()],
+            token_endpoint_auth_methods_supported: vec![
+                "none".to_owned(),
+                "client_secret_post".to_owned(),
+                "client_secret_basic".to_owned(),
+            ],
             scopes_supported: vec!["mcp:tools".to_owned(), "mcp:resources".to_owned()],
         }
     }
@@ -341,7 +362,8 @@ impl AuthStore {
         })
     }
 
-    /// Looks up a registered OAuth client and validates the requested `redirect_uri`.
+    /// Looks up a registered (or built-in manual) OAuth client and validates the
+    /// requested `redirect_uri` and PKCE parameters.
     ///
     /// # Errors
     ///
@@ -353,6 +375,21 @@ impl AuthStore {
         code_challenge: &str,
         code_challenge_method: &str,
     ) -> AuthResult<String> {
+        let guard = self.inner.read().map_err(|_| AuthError::LockError)?;
+        let is_manual = client_id == guard.manual_client_id;
+
+        if is_manual {
+            if !is_safe_redirect_uri(redirect_uri) {
+                return Err(AuthError::InvalidRedirectUri);
+            }
+            if !code_challenge.trim().is_empty() && code_challenge_method != "S256" {
+                return Err(AuthError::InvalidRequest(
+                    "code_challenge_method must be 'S256'".to_owned(),
+                ));
+            }
+            return Ok("Custom MCP Connector".to_owned());
+        }
+
         if code_challenge.trim().is_empty() {
             return Err(AuthError::InvalidRequest(
                 "PKCE code_challenge is required".to_owned(),
@@ -364,7 +401,6 @@ impl AuthStore {
             ));
         }
 
-        let guard = self.inner.read().map_err(|_| AuthError::LockError)?;
         let client = guard
             .clients
             .get(client_id)
@@ -435,8 +471,8 @@ impl AuthStore {
         Ok(code)
     }
 
-    /// Exchanges a single-use authorization code + PKCE `code_verifier` for an
-    /// OAuth 2.1 access token and refresh token.
+    /// Exchanges a single-use authorization code + PKCE `code_verifier` (or manual
+    /// confidential `client_secret`) for an OAuth 2.1 access token and refresh token.
     ///
     /// # Errors
     ///
@@ -445,8 +481,9 @@ impl AuthStore {
         &self,
         code: &str,
         client_id: &str,
+        client_secret: Option<&str>,
         redirect_uri: &str,
-        code_verifier: &str,
+        code_verifier: Option<&str>,
     ) -> AuthResult<TokenResponse> {
         let mut guard = self.inner.write().map_err(|_| AuthError::LockError)?;
         let Some(auth_code) = guard.auth_codes.remove(code) else {
@@ -461,17 +498,40 @@ impl AuthStore {
             return Err(AuthError::InvalidGrant);
         }
 
-        // Verify PKCE S256: BASE64URL_NO_PAD(SHA256(code_verifier)) == code_challenge
-        let computed = pkce_s256(code_verifier);
-        if !constant_time_str_eq(&computed, &auth_code.code_challenge) {
-            return Err(AuthError::InvalidGrant);
+        let is_manual = client_id == guard.manual_client_id;
+        if is_manual {
+            // Manual connector UIs authenticate via client_secret and/or PKCE S256.
+            let secret_ok = client_secret
+                .is_some_and(|sec| constant_time_str_eq(sec, &guard.manual_client_secret));
+            let pkce_ok = !auth_code.code_challenge.is_empty()
+                && code_verifier.is_some_and(|v| {
+                    constant_time_str_eq(&pkce_s256(v), &auth_code.code_challenge)
+                });
+            if !auth_code.code_challenge.is_empty() && !pkce_ok {
+                return Err(AuthError::InvalidGrant);
+            }
+            if !secret_ok && !pkce_ok {
+                return Err(AuthError::InvalidClient);
+            }
+        } else {
+            let Some(verifier) = code_verifier else {
+                return Err(AuthError::InvalidGrant);
+            };
+            let computed = pkce_s256(verifier);
+            if !constant_time_str_eq(&computed, &auth_code.code_challenge) {
+                return Err(AuthError::InvalidGrant);
+            }
         }
 
-        let client_name = guard
-            .clients
-            .get(client_id)
-            .map(|c| c.client_name.clone())
-            .ok_or(AuthError::InvalidClient)?;
+        let client_name = if is_manual {
+            "Custom MCP Connector".to_owned()
+        } else {
+            guard
+                .clients
+                .get(client_id)
+                .map(|c| c.client_name.clone())
+                .ok_or(AuthError::InvalidClient)?
+        };
 
         Ok(issue_token_pair(
             &mut guard,
@@ -703,6 +763,12 @@ fn pkce_s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
+fn is_safe_redirect_uri(uri: &str) -> bool {
+    uri.starts_with("https://")
+        || uri.starts_with("http://localhost")
+        || uri.starts_with("http://127.0.0.1")
+}
+
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
     let hash_a = sha256_bytes(a);
     let hash_b = sha256_bytes(b);
@@ -765,8 +831,9 @@ mod tests {
                 let tokens = store.exchange_authorization_code(
                     &code,
                     &reg.client_id,
+                    None,
                     "https://claude.ai/api/mcp/auth_callback",
-                    verifier,
+                    Some(verifier),
                 );
                 assert!(tokens.is_ok());
                 if let Ok(tokens) = tokens {
