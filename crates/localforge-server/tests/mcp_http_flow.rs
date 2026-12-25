@@ -348,3 +348,71 @@ async fn dashboard_api_lists_and_updates_repos() {
         );
     }
 }
+
+#[tokio::test]
+async fn one_shot_pairing_window_auto_approves_then_closes() {
+    let registry = WorkspaceRegistry::new(Config::default(), None);
+    let audit = AuditLog::default();
+    let approvals = ApprovalBroker::default();
+    let auth = AuthStore::new(generate_bearer_token());
+    let mcp = build_mcp_server(registry.clone(), audit.clone(), Some(approvals.clone()));
+    let state = AppState::new(
+        mcp,
+        registry,
+        auth.clone(),
+        audit,
+        approvals,
+        "https://demo.trycloudflare.com",
+        TunnelKind::CloudflareQuick,
+    );
+    let app = build_mcp_router(state);
+
+    let reg = auth.register_client(localforge_auth::ClientRegistrationRequest {
+        client_name: Some("Gemini".to_owned()),
+        redirect_uris: vec!["https://gemini.google.com/oauth/callback".to_owned()],
+        grant_types: vec![],
+        response_types: vec![],
+        token_endpoint_auth_method: None,
+    });
+    assert!(reg.is_ok());
+    let Ok(reg) = reg else { return };
+
+    // Open a 60-second one-shot auto-pairing window.
+    let _ = auth.open_pairing_window(60);
+    assert!(auth.pairing_window_remaining_secs().is_some());
+
+    let uri = format!(
+        "/oauth/authorize?client_id={}&redirect_uri=https%3A%2F%2Fgemini.google.com%2Foauth%2Fcallback&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz",
+        reg.client_id
+    );
+
+    // First authorize request auto-approves with 303 redirect containing ?code=...
+    let first_req = Request::builder()
+        .method(Method::GET)
+        .uri(&uri)
+        .body(Body::empty());
+    assert!(first_req.is_ok());
+    if let Ok(req) = first_req {
+        let Ok(resp) = app.clone().oneshot(req).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let loc = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(loc.contains("code=lf_code_"));
+        assert!(loc.contains("state=xyz"));
+    }
+
+    // Window was one-shot: second request must fall back to manual consent HTML (200 OK).
+    assert!(auth.pairing_window_remaining_secs().is_none());
+    let second_req = Request::builder()
+        .method(Method::GET)
+        .uri(&uri)
+        .body(Body::empty());
+    assert!(second_req.is_ok());
+    if let Ok(req) = second_req {
+        let Ok(resp) = app.oneshot(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+}

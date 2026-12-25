@@ -150,13 +150,47 @@ async fn oauth_authorize_page(
             .into_response();
     }
 
-    match state.auth.validate_authorize_request(
+    match state.auth.try_auto_approve_authorization(
         &query.client_id,
         &query.redirect_uri,
         &query.code_challenge,
         &query.code_challenge_method,
+        &query.scope,
     ) {
-        Ok(client_name) => Html(render_consent_page(&client_name, &query, None)).into_response(),
+        Ok(Some((code, client_name))) => {
+            state.audit.record(AuditEvent {
+                id: Uuid::new_v4(),
+                timestamp: Utc::now(),
+                actor: format!("oauth:{client_name}"),
+                action: "oauth:auto_approve".to_owned(),
+                repo: None,
+                summary: format!(
+                    "Auto-approved OAuth 2.1 connection for {client_name} during pairing window"
+                ),
+                duration_ms: 0,
+                outcome: AuditOutcome::Success,
+            });
+            let redirect = append_query_params(
+                &query.redirect_uri,
+                &[("code", &code), ("state", &query.state)],
+            );
+            Redirect::to(&redirect).into_response()
+        }
+        Ok(None) => match state.auth.validate_authorize_request(
+            &query.client_id,
+            &query.redirect_uri,
+            &query.code_challenge,
+            &query.code_challenge_method,
+        ) {
+            Ok(client_name) => {
+                Html(render_consent_page(&client_name, &query, None)).into_response()
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Html(render_error_page(&err.to_string())),
+            )
+                .into_response(),
+        },
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Html(render_error_page(&err.to_string())),

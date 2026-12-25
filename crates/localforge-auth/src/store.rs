@@ -195,6 +195,8 @@ struct IssuedRefreshToken {
 struct StoreInner {
     bearer_token: String,
     pairing_code: String,
+    /// Optional deadline during which the next single OAuth consent auto-approves.
+    pairing_window_until: Option<DateTime<Utc>>,
     /// Built-in static OAuth client ID for connector UIs that do not use DCR.
     manual_client_id: String,
     /// Built-in static OAuth client secret for manual confidential connector UIs.
@@ -221,6 +223,7 @@ impl AuthStore {
             inner: Arc::new(RwLock::new(StoreInner {
                 bearer_token,
                 pairing_code: generate_pairing_code(),
+                pairing_window_until: None,
                 manual_client_id: "localforge-client".to_owned(),
                 manual_client_secret,
                 clients: HashMap::new(),
@@ -272,6 +275,91 @@ impl AuthStore {
             guard.pairing_code.clone_from(&next);
         }
         next
+    }
+
+    /// Opens a one-shot auto-pairing window for `duration_secs` seconds (clamped to `10..=300`).
+    ///
+    /// During this window, the next single valid OAuth 2.1 `/oauth/authorize` request
+    /// automatically approves and redirects without requiring manual pairing-code entry,
+    /// then immediately closes the window.
+    pub fn open_pairing_window(&self, duration_secs: i64) -> DateTime<Utc> {
+        let clamped = duration_secs.clamp(10, 300);
+        let until = Utc::now() + Duration::seconds(clamped);
+        if let Ok(mut guard) = self.inner.write() {
+            guard.pairing_window_until = Some(until);
+        }
+        until
+    }
+
+    /// Immediately closes any active auto-pairing window.
+    pub fn close_pairing_window(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.pairing_window_until = None;
+        }
+    }
+
+    /// Returns the remaining whole seconds in the active auto-pairing window, if open.
+    pub fn pairing_window_remaining_secs(&self) -> Option<i64> {
+        let until = self.inner.read().ok()?.pairing_window_until?;
+        let remaining = (until - Utc::now()).num_seconds();
+        if remaining > 0 { Some(remaining) } else { None }
+    }
+
+    /// Attempts to auto-approve an OAuth 2.1 authorization request if a one-shot
+    /// auto-pairing window is currently open.
+    ///
+    /// Returns `Ok(Some(code))` and consumes the window when active, or `Ok(None)`
+    /// if no window is open (caller should display the manual Pairing Code form).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError`] if client, redirect URI, or PKCE validation fails.
+    pub fn try_auto_approve_authorization(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        code_challenge: &str,
+        code_challenge_method: &str,
+        scope: &str,
+    ) -> AuthResult<Option<(String, String)>> {
+        let client_name = self.validate_authorize_request(
+            client_id,
+            redirect_uri,
+            code_challenge,
+            code_challenge_method,
+        )?;
+
+        let mut guard = self.inner.write().map_err(|_| AuthError::LockError)?;
+        let now = Utc::now();
+        let active = guard.pairing_window_until.is_some_and(|until| until > now);
+        if !active {
+            guard.pairing_window_until = None;
+            return Ok(None);
+        }
+
+        // Consume the one-shot window immediately so only a single connector pairs.
+        guard.pairing_window_until = None;
+        guard.auth_codes.retain(|_, v| v.expires_at > now);
+
+        let code = format!("lf_code_{}", random_url_safe(24));
+        let effective_scope = if scope.trim().is_empty() {
+            "mcp:tools mcp:resources".to_owned()
+        } else {
+            scope.trim().to_owned()
+        };
+
+        guard.auth_codes.insert(
+            code.clone(),
+            AuthorizationCode {
+                client_id: client_id.to_owned(),
+                redirect_uri: redirect_uri.to_owned(),
+                code_challenge: code_challenge.to_owned(),
+                scope: effective_scope,
+                expires_at: now + Duration::minutes(AUTH_CODE_TTL_MINUTES),
+            },
+        );
+
+        Ok(Some((code, client_name)))
     }
 
     /// Builds the RFC 9728 Protected Resource Metadata document for `base_url`.
