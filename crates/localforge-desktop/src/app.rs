@@ -11,8 +11,8 @@ use localforge_server::{
     run_toolchain_doctor,
 };
 use localforge_ui::{
-    BRAND_BLUE, Icon, Palette, TextRole, ThemeMode, Tone, apply_theme, danger_button, divider,
-    install_fonts, nav_item, primary_button, secondary_button, space, status_dot,
+    BRAND_BLUE, Icon, Palette, TextRole, ThemeMode, Tone, apply_theme, divider, install_fonts,
+    nav_item, space, status_dot,
 };
 
 use crate::views;
@@ -452,32 +452,38 @@ impl LocalForgeApp {
 
                 // Bottom footer: compact Bridge Power Card + Theme toggle
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    // Theme row
+                    // Theme row (painted directly so hovering text never blocks clicks)
                     let (theme_icon, theme_text) = match self.theme {
                         ThemeMode::Dark => (Icon::Sun, "Light Appearance"),
                         ThemeMode::Light => (Icon::Moon, "Dark Appearance"),
                     };
                     let desired = vec2(ui.available_width(), 34.0);
                     let (t_rect, t_resp) = ui.allocate_exact_size(desired, Sense::click());
-                    let t_bg = if t_resp.hovered() {
+                    let t_resp = t_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let row_bg = if t_resp.hovered() {
                         palette.surface_raised
                     } else {
                         egui::Color32::TRANSPARENT
                     };
-                    ui.painter()
-                        .rect_filled(t_rect, CornerRadius::same(8), t_bg);
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(t_rect.shrink2(vec2(10.0, 0.0)))
-                            .layout(Layout::left_to_right(Align::Center)),
+                    let label_color = if t_resp.hovered() {
+                        palette.text
+                    } else {
+                        palette.text_muted
+                    };
+                    let painter = ui.painter();
+                    painter.rect_filled(t_rect, CornerRadius::same(8), row_bg);
+                    theme_icon.paint(
+                        painter,
+                        egui::pos2(t_rect.left() + 18.0, t_rect.center().y),
+                        15.0,
+                        label_color,
                     );
-                    let (ir, _) = child.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    theme_icon.paint(child.painter(), ir.center(), 15.0, palette.text_muted);
-                    child.add_space(6.0);
-                    child.label(
-                        TextRole::BodySmall
-                            .text(theme_text)
-                            .color(palette.text_muted),
+                    painter.text(
+                        egui::pos2(t_rect.left() + 34.0, t_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        theme_text,
+                        TextRole::BodySmall.font(),
+                        label_color,
                     );
                     if t_resp.clicked() {
                         self.theme = self.theme.toggled();
@@ -488,50 +494,84 @@ impl LocalForgeApp {
                     divider(ui, palette);
                     ui.add_space(space::SM);
 
-                    // Compact Bridge Status & Power Card
+                    // Compact Bridge Status & Power Card (top-down layout so ONLINE sits at top)
                     Frame::NONE
                         .fill(palette.surface_sunken)
                         .stroke(Stroke::new(1.0_f32, palette.border))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
-                            let (phase_label, phase_tone) = match &snap.phase {
-                                BridgePhase::Running => ("ONLINE", Tone::Success),
-                                BridgePhase::Starting => ("STARTING…", Tone::Warning),
-                                BridgePhase::Stopped => ("OFFLINE", Tone::Neutral),
-                                BridgePhase::Error(_) => ("ERROR", Tone::Danger),
-                            };
-                            status_dot(ui, palette, phase_tone, phase_label);
-                            ui.add_space(4.0);
-                            ui.label(
-                                TextRole::MonoSmall
-                                    .text(snap.tunnel_kind.to_string())
-                                    .color(palette.text_muted),
-                            );
-                            ui.add_space(space::SM);
-                            match snap.phase {
-                                BridgePhase::Running => {
-                                    if danger_button(ui, palette, "Stop Bridge").clicked() {
-                                        self.stop_bridge(ctx);
-                                        self.show_toast(
-                                            "Stopping LocalForge bridge",
-                                            Tone::Warning,
-                                        );
+                            ui.set_width(ui.available_width());
+                            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                let (phase_label, phase_tone) = match &snap.phase {
+                                    BridgePhase::Running => ("ONLINE", Tone::Success),
+                                    BridgePhase::Starting => ("STARTING…", Tone::Warning),
+                                    BridgePhase::Stopped => ("OFFLINE", Tone::Neutral),
+                                    BridgePhase::Error(_) => ("ERROR", Tone::Danger),
+                                };
+                                status_dot(ui, palette, phase_tone, phase_label);
+                                ui.add_space(4.0);
+                                ui.label(
+                                    TextRole::MonoSmall
+                                        .text(snap.tunnel_kind.to_string())
+                                        .color(palette.text_muted),
+                                );
+                                ui.add_space(space::SM);
+                                let full_w = ui.available_width();
+                                match snap.phase {
+                                    BridgePhase::Running => {
+                                        let btn = egui::Button::new(
+                                            TextRole::LabelStrong
+                                                .text("Stop Bridge")
+                                                .color(palette.danger),
+                                        )
+                                        .fill(palette.danger_soft)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            palette.danger.gamma_multiply(0.45),
+                                        ))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(full_w, 34.0));
+                                        if ui.add(btn).clicked() {
+                                            self.stop_bridge(ctx);
+                                            self.show_toast(
+                                                "Stopping LocalForge bridge",
+                                                Tone::Warning,
+                                            );
+                                        }
+                                    }
+                                    BridgePhase::Starting => {
+                                        let btn = egui::Button::new(
+                                            TextRole::BodySmall
+                                                .text("Negotiating…")
+                                                .color(palette.text_muted),
+                                        )
+                                        .fill(palette.surface_raised)
+                                        .stroke(Stroke::new(1.0_f32, palette.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(full_w, 34.0));
+                                        let _ = ui.add(btn);
+                                    }
+                                    BridgePhase::Stopped | BridgePhase::Error(_) => {
+                                        let btn = egui::Button::new(
+                                            TextRole::LabelStrong
+                                                .text("Start Bridge")
+                                                .color(palette.on_primary),
+                                        )
+                                        .fill(palette.primary)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(full_w, 34.0));
+                                        if ui.add(btn).clicked() {
+                                            self.start_bridge(ctx);
+                                            self.show_toast(
+                                                "Starting LocalForge bridge",
+                                                Tone::Primary,
+                                            );
+                                        }
                                     }
                                 }
-                                BridgePhase::Starting => {
-                                    let _ = secondary_button(ui, palette, "Negotiating…");
-                                }
-                                BridgePhase::Stopped | BridgePhase::Error(_) => {
-                                    if primary_button(ui, palette, "Start Bridge").clicked() {
-                                        self.start_bridge(ctx);
-                                        self.show_toast(
-                                            "Starting LocalForge bridge",
-                                            Tone::Primary,
-                                        );
-                                    }
-                                }
-                            }
+                            });
                         });
                 });
             });
@@ -581,37 +621,43 @@ impl eframe::App for LocalForgeApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let avail = ui.available_width();
-                        let width = avail.min(MAX_CONTENT_WIDTH);
+                        let width = avail.clamp(320.0, MAX_CONTENT_WIDTH);
                         let left_pad = ((avail - width) * 0.5).max(0.0);
 
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
                             if left_pad > 0.0 {
                                 ui.add_space(left_pad);
                             }
-                            ui.vertical(|ui| {
-                                ui.set_width(width);
-                                match self.tab {
-                                    NavTab::Overview => {
-                                        views::overview(self, ui, ctx, palette, &snap);
+                            ui.allocate_ui_with_layout(
+                                vec2(width, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_min_width(width);
+                                    ui.set_max_width(width);
+                                    match self.tab {
+                                        NavTab::Overview => {
+                                            views::overview(self, ui, ctx, palette, &snap);
+                                        }
+                                        NavTab::Approvals => {
+                                            views::approvals(self, ui, palette, &snap);
+                                        }
+                                        NavTab::Repositories => {
+                                            views::repositories(self, ui, palette, &snap);
+                                        }
+                                        NavTab::Activity => {
+                                            views::activity(self, ui, palette, &snap);
+                                        }
+                                        NavTab::Clients => {
+                                            views::clients(self, ui, palette, &snap);
+                                        }
+                                        NavTab::Settings => {
+                                            views::settings(self, ui, ctx, palette, &snap);
+                                        }
                                     }
-                                    NavTab::Approvals => {
-                                        views::approvals(self, ui, palette, &snap);
-                                    }
-                                    NavTab::Repositories => {
-                                        views::repositories(self, ui, palette, &snap);
-                                    }
-                                    NavTab::Activity => {
-                                        views::activity(self, ui, palette, &snap);
-                                    }
-                                    NavTab::Clients => {
-                                        views::clients(self, ui, palette, &snap);
-                                    }
-                                    NavTab::Settings => {
-                                        views::settings(self, ui, ctx, palette, &snap);
-                                    }
-                                }
-                                ui.add_space(space::XL);
-                            });
+                                    ui.add_space(space::XL);
+                                },
+                            );
                         });
                     });
             });

@@ -29,7 +29,7 @@ fn main() -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_title("LocalForge — Cloud-to-Local MCP Bridge")
             .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([860.0, 560.0]),
+            .with_min_inner_size([720.0, 520.0]),
         ..eframe::NativeOptions::default()
     };
 

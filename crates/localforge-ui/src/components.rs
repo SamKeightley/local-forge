@@ -53,19 +53,23 @@ pub fn section_header(ui: &mut Ui, palette: Palette, title: &str, subtitle: Opti
     }
 }
 
-/// Renders a standard rounded surface card with hairline border and generous padding.
+/// Renders a standard rounded surface card spanning the full available width
+/// with hairline border and generous padding.
 pub fn card<R>(ui: &mut Ui, palette: Palette, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::NONE
         .fill(palette.surface)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(radius::CARD))
         .inner_margin(Margin::same(20))
-        .show(ui, add_contents)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
         .inner
 }
 
 /// Renders a silky-smooth rounded brand-gradient hero card (`BRAND_TEAL` -> `BRAND_BLUE`)
-/// with properly rounded corners and subtle top inner rim highlight.
+/// tessellated as a true rounded-rectangle GPU triangle fan with zero corner artifacts.
 pub fn hero_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     let mut inner_out = None;
     let margin = 24_i8;
@@ -73,7 +77,7 @@ pub fn hero_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
         .corner_radius(CornerRadius::same(radius::SHEET))
         .inner_margin(Margin::same(margin))
         .show(ui, |ui| {
-            // Paint background layer behind contents using an exact layered rounded gradient.
+            ui.set_width(ui.available_width());
             let layer_idx = ui.painter().add(egui::Shape::Noop);
             ui.visuals_mut().override_text_color = Some(ON_GRADIENT);
             let val = add_contents(ui);
@@ -97,75 +101,83 @@ fn unreachable_placeholder<R>() -> R {
     }
 }
 
+#[allow(clippy::suboptimal_flops)]
 fn build_rounded_gradient_shapes(rect: Rect, corner_r: u8) -> Vec<egui::Shape> {
-    let mut shapes = Vec::with_capacity(28);
-    let r = f32::from(corner_r);
-    let rounding = CornerRadius::same(corner_r);
-    // Base fill
-    shapes.push(egui::Shape::rect_filled(rect, rounding, BRAND_BLUE));
-
-    // Layered horizontal bands clipped cleanly inside the rounded silhouette for a true
-    // smooth vertical gradient without sharp polygon corner overflow.
-    let steps = 20_u8;
-    let steps_f = f32::from(steps);
+    let r = f32::from(corner_r)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
     let h = rect.height().max(1.0);
-    for i in 0..steps {
-        let t0 = f32::from(i) / steps_f;
-        let t1 = f32::from(i + 1) / steps_f;
-        let y0 = h.mul_add(t0, rect.top());
-        let y1 = (h.mul_add(t1, rect.top()) + 0.75).min(rect.bottom());
-        let ym = f32::midpoint(y0, y1);
+    let color_at_y = |y: f32| -> Color32 {
+        let t = ((y - rect.top()) / h).clamp(0.0, 1.0);
+        lerp_color(BRAND_TEAL, BRAND_BLUE, t)
+    };
 
-        // Horizontal inset matching the rounded corner arc at height ym.
-        let inset = corner_inset_at_y(rect, r, ym);
-        let band = Rect::from_min_max(
-            pos2(rect.left() + inset, y0),
-            pos2(rect.right() - inset, y1),
-        );
-        if band.width() <= 0.5 {
-            continue;
+    // Exact mathematical rounded-rectangle perimeter (16 smooth arc segments per corner).
+    let segs_per_corner = 16_u8;
+    let mut perimeter: Vec<egui::Pos2> = Vec::with_capacity(usize::from(segs_per_corner) * 4 + 4);
+    let corners = [
+        (
+            pos2(rect.right() - r, rect.top() + r),
+            -std::f32::consts::FRAC_PI_2,
+            0.0_f32,
+        ),
+        (
+            pos2(rect.right() - r, rect.bottom() - r),
+            0.0_f32,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            pos2(rect.left() + r, rect.bottom() - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            pos2(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            std::f32::consts::PI * 1.5,
+        ),
+    ];
+
+    for (center, start_a, end_a) in corners {
+        for step in 0..=segs_per_corner {
+            let frac = f32::from(step) / f32::from(segs_per_corner);
+            let angle = start_a + (end_a - start_a) * frac;
+            perimeter.push(pos2(center.x + angle.cos() * r, center.y + angle.sin() * r));
         }
-        let color = lerp_color(BRAND_TEAL, BRAND_BLUE, t0);
-        let band_rounding = if i == 0 {
-            CornerRadius {
-                nw: corner_r,
-                ne: corner_r,
-                sw: 0,
-                se: 0,
-            }
-        } else if i + 1 == steps {
-            CornerRadius {
-                nw: 0,
-                ne: 0,
-                sw: corner_r,
-                se: corner_r,
-            }
-        } else {
-            CornerRadius::ZERO
-        };
-        shapes.push(egui::Shape::rect_filled(band, band_rounding, color));
     }
 
-    // Subtle crisp inner highlight rim
-    shapes.push(egui::Shape::rect_stroke(
-        rect,
-        rounding,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
-        egui::StrokeKind::Inside,
-    ));
-    shapes
-}
+    let mut mesh = egui::epaint::Mesh::default();
+    let white_uv = egui::epaint::WHITE_UV;
+    let center = rect.center();
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: white_uv,
+        color: color_at_y(center.y),
+    });
 
-fn corner_inset_at_y(rect: Rect, r: f32, y: f32) -> f32 {
-    let dy_top = y - rect.top();
-    let dy_bot = rect.bottom() - y;
-    let edge_dy = dy_top.min(dy_bot);
-    if edge_dy >= r || r <= 0.0 {
-        0.0
-    } else {
-        let d = r - edge_dy;
-        (r - d.mul_add(-d, r * r).max(0.0).sqrt()).max(0.0)
+    for &pt in &perimeter {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pt,
+            uv: white_uv,
+            color: color_at_y(pt.y),
+        });
     }
+
+    let count = u32::try_from(perimeter.len()).unwrap_or(0);
+    for i in 0..count {
+        let next = if i + 1 == count { 1 } else { i + 2 };
+        mesh.indices.extend_from_slice(&[0, i + 1, next]);
+    }
+
+    vec![
+        egui::Shape::mesh(mesh),
+        egui::Shape::rect_stroke(
+            rect,
+            CornerRadius::same(corner_r),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+            egui::StrokeKind::Inside,
+        ),
+    ]
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -270,6 +282,8 @@ pub fn toggle_switch(ui: &mut Ui, palette: Palette, on: &mut bool) -> Response {
 }
 
 /// Inline segmented control allowing 1-click switching between mutually exclusive options.
+///
+/// Always lays out options left-to-right even when placed inside a right-to-left container.
 pub fn segmented_control<T: Copy + PartialEq>(
     ui: &mut Ui,
     palette: Palette,
@@ -283,7 +297,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
         .corner_radius(CornerRadius::same(radius::CONTROL))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for &(value, label) in options {
                     let active = *current == value;
@@ -347,8 +361,8 @@ pub fn danger_button(ui: &mut Ui, palette: Palette, label: &str) -> Response {
     ui.add(btn)
 }
 
-/// Architectural sidebar navigation row with crisp vector icon, left accent rail,
-/// and optional live badge count.
+/// Architectural sidebar navigation row painted directly so the entire button
+/// surface (including icon, text, and badge) is 100% clickable with zero dead zones.
 pub fn nav_item(
     ui: &mut Ui,
     palette: Palette,
@@ -359,6 +373,7 @@ pub fn nav_item(
 ) -> Response {
     let desired = vec2(ui.available_width(), 38.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
     let bg = if selected {
         palette.primary_soft
@@ -367,54 +382,86 @@ pub fn nav_item(
     } else {
         Color32::TRANSPARENT
     };
-    let fg = if selected {
+    let icon_color = if selected {
         palette.primary
     } else if response.hovered() {
         palette.text
     } else {
         palette.text_muted
     };
+    let text_color = if selected || response.hovered() {
+        palette.text
+    } else {
+        palette.text_muted
+    };
 
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(radius::CONTROL), bg);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius::CONTROL), bg);
 
     if selected {
         let rail = Rect::from_min_size(
             pos2(rect.left() + 2.0, rect.top() + 8.0),
             vec2(3.0, rect.height() - 16.0),
         );
-        ui.painter()
-            .rect_filled(rail, CornerRadius::same(2), palette.primary);
+        painter.rect_filled(rail, CornerRadius::same(2), palette.primary);
     }
 
-    let inner = rect.shrink2(vec2(12.0, 0.0));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    let (icon_rect, _) = child.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-    icon.paint(child.painter(), icon_rect.center(), 16.0, fg);
-    child.add_space(6.0);
-    let text = if selected {
-        TextRole::LabelStrong.text(label).color(palette.text)
-    } else {
-        TextRole::Body.text(label).color(fg)
-    };
-    child.label(text);
+    // Paint vector icon directly (no child widget stealing pointer events).
+    let icon_center = pos2(rect.left() + 22.0, rect.center().y);
+    icon.paint(painter, icon_center, 16.0, icon_color);
 
+    // Paint label directly.
+    let font = if selected {
+        TextRole::LabelStrong.font()
+    } else {
+        TextRole::Body.font()
+    };
+    painter.text(
+        pos2(rect.left() + 40.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        text_color,
+    );
+
+    // Paint compact right-aligned pill badge directly.
     if let Some((count, tone)) = badge
         && count > 0
     {
-        child.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            status_chip(ui, palette, &count.to_string(), tone);
-        });
+        let (fg, soft) = tone.colors(palette);
+        let text = count.to_string();
+        let galley = painter.layout_no_wrap(text, TextRole::Caption.font(), fg);
+        let pill_w = (galley.size().x + 14.0).max(24.0);
+        let pill_h = 20.0_f32;
+        let pill_rect = Rect::from_min_size(
+            pos2(
+                rect.right() - pill_w - 10.0,
+                pill_h.mul_add(-0.5, rect.center().y),
+            ),
+            vec2(pill_w, pill_h),
+        );
+        painter.rect(
+            pill_rect,
+            CornerRadius::same(radius::PILL),
+            soft,
+            Stroke::new(1.0_f32, fg.gamma_multiply(0.45)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(
+                galley.size().x.mul_add(-0.5, pill_rect.center().x),
+                galley.size().y.mul_add(-0.5, pill_rect.center().y),
+            ),
+            galley,
+            fg,
+        );
     }
 
     response
 }
 
-/// Grouped setting row (label & description left, interactive control neatly right-aligned).
+/// Grouped setting row that stays two-column on wide windows and stacks cleanly
+/// when narrow so controls never clip.
 pub fn setting_row(
     ui: &mut Ui,
     palette: Palette,
@@ -422,17 +469,38 @@ pub fn setting_row(
     description: &str,
     control: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal(|ui| {
+    if ui.available_width() < 560.0 {
         ui.vertical(|ui| {
             ui.label(TextRole::LabelStrong.text(title).color(palette.text));
-            ui.label(
-                TextRole::BodySmall
-                    .text(description)
-                    .color(palette.text_muted),
+            ui.add(
+                egui::Label::new(
+                    TextRole::BodySmall
+                        .text(description)
+                        .color(palette.text_muted),
+                )
+                .wrap(),
             );
+            ui.add_space(space::SM);
+            ui.horizontal(control);
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
-    });
+    } else {
+        ui.horizontal(|ui| {
+            let max_label_w = (ui.available_width() * 0.56).max(200.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(max_label_w);
+                ui.label(TextRole::LabelStrong.text(title).color(palette.text));
+                ui.add(
+                    egui::Label::new(
+                        TextRole::BodySmall
+                            .text(description)
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), control);
+        });
+    }
 }
 
 /// Centered empty state with soft icon badge, clear explanation, and optional CTA.
@@ -472,6 +540,21 @@ pub fn copy_well(
     display_value: &str,
     copy_value: &str,
 ) -> bool {
+    copy_well_with_actions(ui, palette, label, display_value, copy_value, |_| {})
+}
+
+/// Sunken monospace well displaying a value with a built-in Copy button plus
+/// additional right-aligned action buttons inside the well so nothing clips.
+///
+/// Returns `true` when the user clicks Copy.
+pub fn copy_well_with_actions(
+    ui: &mut Ui,
+    palette: Palette,
+    label: &str,
+    display_value: &str,
+    copy_value: &str,
+    extra_actions: impl FnOnce(&mut Ui),
+) -> bool {
     let mut copied = false;
     Frame::NONE
         .fill(palette.surface_sunken)
@@ -479,7 +562,9 @@ pub fn copy_well(
         .corner_radius(CornerRadius::same(radius::CONTROL))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.set_width(ui.available_width());
+            let narrow = ui.available_width() < 460.0;
+            if narrow {
                 ui.vertical(|ui| {
                     ui.label(
                         TextRole::Caption
@@ -487,15 +572,44 @@ pub fn copy_well(
                             .color(palette.text_faint),
                     );
                     ui.add_space(3.0);
-                    ui.label(TextRole::Mono.text(display_value).color(palette.text));
+                    ui.add(
+                        egui::Label::new(TextRole::Mono.text(display_value).color(palette.text))
+                            .wrap(),
+                    );
+                    ui.add_space(space::SM);
+                    ui.horizontal_wrapped(|ui| {
+                        if secondary_button(ui, palette, "Copy").clicked() {
+                            ui.ctx().copy_text(copy_value.to_owned());
+                            copied = true;
+                        }
+                        extra_actions(ui);
+                    });
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, palette, "Copy").clicked() {
-                        ui.ctx().copy_text(copy_value.to_owned());
-                        copied = true;
-                    }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            TextRole::Caption
+                                .text(label.to_ascii_uppercase())
+                                .color(palette.text_faint),
+                        );
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(
+                                TextRole::Mono.text(display_value).color(palette.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        extra_actions(ui);
+                        if secondary_button(ui, palette, "Copy").clicked() {
+                            ui.ctx().copy_text(copy_value.to_owned());
+                            copied = true;
+                        }
+                    });
                 });
-            });
+            }
         });
     copied
 }

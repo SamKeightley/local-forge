@@ -13,9 +13,9 @@ pub mod icons;
 pub mod tokens;
 
 pub use components::{
-    Tone, card, copy_well, danger_button, divider, empty_state, hero_card, hero_ghost_button,
-    nav_item, page_header, primary_button, secondary_button, section_header, segmented_control,
-    setting_row, stat_tile, status_chip, status_dot, toggle_switch,
+    Tone, card, copy_well, copy_well_with_actions, danger_button, divider, empty_state, hero_card,
+    hero_ghost_button, nav_item, page_header, primary_button, secondary_button, section_header,
+    segmented_control, setting_row, stat_tile, status_chip, status_dot, toggle_switch,
 };
 pub use fonts::{TextRole, install_fonts};
 pub use icons::Icon;

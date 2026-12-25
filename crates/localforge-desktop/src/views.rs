@@ -11,9 +11,9 @@ use localforge_core::{ApprovalDecision, AuditOutcome, PermissionTier, TunnelKind
 use localforge_server::{BridgePhase, BridgeSnapshot};
 use localforge_ui::{
     ACCENT_CTA, Icon, ON_ACCENT_CTA, ON_GRADIENT, Palette, TextRole, Tone, card, copy_well,
-    danger_button, divider, empty_state, hero_card, hero_ghost_button, page_header, primary_button,
-    secondary_button, section_header, segmented_control, setting_row, space, stat_tile,
-    status_chip, status_dot, toggle_switch,
+    copy_well_with_actions, danger_button, divider, empty_state, hero_card, hero_ghost_button,
+    page_header, primary_button, secondary_button, section_header, segmented_control, setting_row,
+    space, stat_tile, status_chip, status_dot, toggle_switch,
 };
 
 use crate::app::{AuditFilter, ConnectTab, LocalForgeApp, NavTab};
@@ -79,15 +79,23 @@ pub fn overview(
         ui.label(TextRole::Hero.text(headline).color(ON_GRADIENT));
         ui.add_space(space::SM);
 
-        // Frosted URL pill well inside the hero card
+        // Frosted URL pill well inside the hero card (wraps cleanly on narrow windows)
         Frame::NONE
             .fill(Color32::from_rgba_unmultiplied(6, 17, 28, 105))
             .stroke(Stroke::new(1.0_f32, ON_GRADIENT.gamma_multiply(0.22)))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(TextRole::Mono.text(&snap.mcp_url).color(ON_GRADIENT));
+                    let url_w = (ui.available_width() - 96.0).max(140.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(url_w);
+                        ui.add(
+                            egui::Label::new(TextRole::Mono.text(&snap.mcp_url).color(ON_GRADIENT))
+                                .wrap(),
+                        );
+                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let copy_inline = egui::Button::new(
                             TextRole::Caption.text("Copy URL").color(ON_GRADIENT),
@@ -231,48 +239,89 @@ pub fn overview(
             });
     }
 
-    // 3. Equal-width 4-column KPI Grid
+    // 3. Responsive KPI Grid (4 columns wide, 2×2 on compact windows)
     ui.add_space(space::LG);
     let enabled_repos = snap.repos.iter().filter(|r| r.enabled).count();
     let connected = snap.sessions.len() + snap.oauth_clients.len();
-    ui.columns(4, |cols| {
-        stat_tile(
-            &mut cols[0],
-            palette,
-            "MCP TOOLS",
-            &snap.tool_count.to_string(),
-            Icon::Tools,
-            Tone::Primary,
-        );
-        stat_tile(
-            &mut cols[1],
-            palette,
-            "ACTIVE REPOS",
-            &format!("{enabled_repos} / {}", snap.repos.len()),
-            Icon::Folder,
-            Tone::Success,
-        );
-        stat_tile(
-            &mut cols[2],
-            palette,
-            "CONNECTED",
-            &connected.to_string(),
-            Icon::Link,
-            Tone::Primary,
-        );
-        stat_tile(
-            &mut cols[3],
-            palette,
-            "APPROVALS",
-            &snap.pending_approvals.len().to_string(),
-            Icon::Shield,
-            if snap.pending_approvals.is_empty() {
-                Tone::Neutral
-            } else {
-                Tone::Warning
-            },
-        );
-    });
+    let approvals_tone = if snap.pending_approvals.is_empty() {
+        Tone::Neutral
+    } else {
+        Tone::Warning
+    };
+    if ui.available_width() >= 660.0 {
+        ui.columns(4, |cols| {
+            stat_tile(
+                &mut cols[0],
+                palette,
+                "MCP TOOLS",
+                &snap.tool_count.to_string(),
+                Icon::Tools,
+                Tone::Primary,
+            );
+            stat_tile(
+                &mut cols[1],
+                palette,
+                "ACTIVE REPOS",
+                &format!("{enabled_repos} / {}", snap.repos.len()),
+                Icon::Folder,
+                Tone::Success,
+            );
+            stat_tile(
+                &mut cols[2],
+                palette,
+                "CONNECTED",
+                &connected.to_string(),
+                Icon::Link,
+                Tone::Primary,
+            );
+            stat_tile(
+                &mut cols[3],
+                palette,
+                "APPROVALS",
+                &snap.pending_approvals.len().to_string(),
+                Icon::Shield,
+                approvals_tone,
+            );
+        });
+    } else {
+        ui.columns(2, |cols| {
+            stat_tile(
+                &mut cols[0],
+                palette,
+                "MCP TOOLS",
+                &snap.tool_count.to_string(),
+                Icon::Tools,
+                Tone::Primary,
+            );
+            stat_tile(
+                &mut cols[1],
+                palette,
+                "ACTIVE REPOS",
+                &format!("{enabled_repos} / {}", snap.repos.len()),
+                Icon::Folder,
+                Tone::Success,
+            );
+        });
+        ui.add_space(space::SM);
+        ui.columns(2, |cols| {
+            stat_tile(
+                &mut cols[0],
+                palette,
+                "CONNECTED",
+                &connected.to_string(),
+                Icon::Link,
+                Tone::Primary,
+            );
+            stat_tile(
+                &mut cols[1],
+                palette,
+                "APPROVALS",
+                &snap.pending_approvals.len().to_string(),
+                Icon::Shield,
+                approvals_tone,
+            );
+        });
+    }
 
     // 4. Progressive-disclosure Quick Connect card
     ui.add_space(space::LG);
@@ -282,7 +331,9 @@ pub fn overview(
     ui.add_space(space::LG);
     card(ui, palette, |ui| {
         ui.horizontal(|ui| {
-            section_header(ui, palette, "Recent Activity", None);
+            ui.vertical(|ui| {
+                section_header(ui, palette, "Recent Activity", None);
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary_button(ui, palette, "View All").clicked() {
                     app.tab = NavTab::Activity;
@@ -321,22 +372,36 @@ fn setup_progress_rail(
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(16, 11))
         .show(ui, |ui| {
-            ui.columns(3, |cols| {
-                if step_pill(&mut cols[0], palette, 1, "Add a local repo", step1_done).clicked()
-                    && !step1_done
-                {
-                    app.add_repo.open = true;
-                    app.tab = NavTab::Repositories;
-                }
-                let _ = step_pill(&mut cols[1], palette, 2, "HTTPS tunnel active", step2_done);
-                let _ = step_pill(
-                    &mut cols[2],
-                    palette,
-                    3,
-                    "Pair Gemini / Claude / ChatGPT",
-                    step3_done,
-                );
-            });
+            ui.set_width(ui.available_width());
+            if ui.available_width() >= 620.0 {
+                ui.columns(3, |cols| {
+                    if step_pill(&mut cols[0], palette, 1, "Add a local repo", step1_done).clicked()
+                        && !step1_done
+                    {
+                        app.add_repo.open = true;
+                        app.tab = NavTab::Repositories;
+                    }
+                    let _ = step_pill(&mut cols[1], palette, 2, "HTTPS tunnel active", step2_done);
+                    let _ = step_pill(
+                        &mut cols[2],
+                        palette,
+                        3,
+                        "Pair Gemini / Claude / ChatGPT",
+                        step3_done,
+                    );
+                });
+            } else {
+                ui.vertical(|ui| {
+                    if step_pill(ui, palette, 1, "Add a local repo", step1_done).clicked()
+                        && !step1_done
+                    {
+                        app.add_repo.open = true;
+                        app.tab = NavTab::Repositories;
+                    }
+                    let _ = step_pill(ui, palette, 2, "HTTPS tunnel active", step2_done);
+                    let _ = step_pill(ui, palette, 3, "Pair Gemini / Claude / ChatGPT", step3_done);
+                });
+            }
         });
 }
 
@@ -384,49 +449,75 @@ fn quick_connect_card(
     snap: &BridgeSnapshot,
 ) {
     card(ui, palette, |ui| {
-        ui.horizontal(|ui| {
+        let narrow = ui.available_width() < 640.0;
+        if narrow {
             section_header(
                 ui,
                 palette,
                 "Credentials & Client Config",
                 Some("Copy your Pairing Code, Bearer Token, or ready-to-paste JSON snippet."),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let _ = segmented_control(
-                    ui,
-                    palette,
-                    &mut app.connect_tab,
-                    &[
-                        (ConnectTab::WebChat, "Web Chat"),
-                        (ConnectTab::CliHttp, "CLI / IDE"),
-                        (ConnectTab::Stdio, "Local stdio"),
-                    ],
-                );
+            ui.add_space(space::SM);
+            let _ = segmented_control(
+                ui,
+                palette,
+                &mut app.connect_tab,
+                &[
+                    (ConnectTab::WebChat, "Web Chat"),
+                    (ConnectTab::CliHttp, "CLI / IDE"),
+                    (ConnectTab::Stdio, "Local stdio"),
+                ],
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    section_header(
+                        ui,
+                        palette,
+                        "Credentials & Client Config",
+                        Some(
+                            "Copy your Pairing Code, Bearer Token, or ready-to-paste JSON snippet.",
+                        ),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let _ = segmented_control(
+                        ui,
+                        palette,
+                        &mut app.connect_tab,
+                        &[
+                            (ConnectTab::WebChat, "Web Chat"),
+                            (ConnectTab::CliHttp, "CLI / IDE"),
+                            (ConnectTab::Stdio, "Local stdio"),
+                        ],
+                    );
+                });
             });
-        });
+        }
 
         ui.add_space(space::MD);
 
         match app.connect_tab {
             ConnectTab::WebChat => {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_min_width((ui.available_width() - 96.0).max(200.0));
-                        if copy_well(
-                            ui,
-                            palette,
-                            "Fallback OAuth Pairing Code (if not using 1-Click Auto-Pairing)",
-                            &snap.pairing_code,
-                            &snap.pairing_code,
-                        ) {
-                            app.show_toast("Copied Pairing Code", Tone::Success);
+                let mut rotated = false;
+                if copy_well_with_actions(
+                    ui,
+                    palette,
+                    "Fallback OAuth Pairing Code (if not using 1-Click Auto-Pairing)",
+                    &snap.pairing_code,
+                    &snap.pairing_code,
+                    |ui| {
+                        if secondary_button(ui, palette, "Rotate").clicked() {
+                            rotated = true;
                         }
-                    });
-                    if secondary_button(ui, palette, "Rotate").clicked() {
-                        let _ = app.controller.rotate_pairing_code();
-                        app.show_toast("Rotated pairing code", Tone::Primary);
-                    }
-                });
+                    },
+                ) {
+                    app.show_toast("Copied Pairing Code", Tone::Success);
+                }
+                if rotated {
+                    let _ = app.controller.rotate_pairing_code();
+                    app.show_toast("Rotated pairing code", Tone::Primary);
+                }
 
                 ui.add_space(space::SM);
                 let toggle_text = if app.show_manual_oauth {
@@ -439,9 +530,30 @@ fn quick_connect_card(
                 }
                 if app.show_manual_oauth {
                     ui.add_space(space::SM);
-                    ui.columns(2, |cols| {
+                    if ui.available_width() >= 600.0 {
+                        ui.columns(2, |cols| {
+                            if copy_well(
+                                &mut cols[0],
+                                palette,
+                                "OAuth Client ID",
+                                &snap.manual_client_id,
+                                &snap.manual_client_id,
+                            ) {
+                                app.show_toast("Copied OAuth Client ID", Tone::Success);
+                            }
+                            if copy_well(
+                                &mut cols[1],
+                                palette,
+                                "OAuth Client Secret",
+                                &snap.manual_client_secret,
+                                &snap.manual_client_secret,
+                            ) {
+                                app.show_toast("Copied OAuth Client Secret", Tone::Success);
+                            }
+                        });
+                    } else {
                         if copy_well(
-                            &mut cols[0],
+                            ui,
                             palette,
                             "OAuth Client ID",
                             &snap.manual_client_id,
@@ -449,8 +561,9 @@ fn quick_connect_card(
                         ) {
                             app.show_toast("Copied OAuth Client ID", Tone::Success);
                         }
+                        ui.add_space(space::SM);
                         if copy_well(
-                            &mut cols[1],
+                            ui,
                             palette,
                             "OAuth Client Secret",
                             &snap.manual_client_secret,
@@ -458,7 +571,7 @@ fn quick_connect_card(
                         ) {
                             app.show_toast("Copied OAuth Client Secret", Tone::Success);
                         }
-                    });
+                    }
                 }
             }
             ConnectTab::CliHttp => {
@@ -466,18 +579,16 @@ fn quick_connect_card(
                     "{{\n  \"mcpServers\": {{\n    \"localforge\": {{\n      \"httpUrl\": \"{}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
                     snap.mcp_url, snap.bearer_token
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         TextRole::BodySmall
                             .text("For Gemini CLI (~/.gemini/settings.json), Cursor, or VS Code:")
                             .color(palette.text_muted),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, palette, "Copy JSON Config").clicked() {
-                            ctx.copy_text(snippet.clone());
-                            app.show_toast("Copied HTTP MCP JSON config", Tone::Success);
-                        }
-                    });
+                    if primary_button(ui, palette, "Copy JSON Config").clicked() {
+                        ctx.copy_text(snippet.clone());
+                        app.show_toast("Copied HTTP MCP JSON config", Tone::Success);
+                    }
                 });
                 ui.add_space(space::SM);
                 let display_tok = if app.reveal_token {
@@ -485,35 +596,35 @@ fn quick_connect_card(
                 } else {
                     "••••••••••••••••••••••••••••••••"
                 };
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_min_width((ui.available_width() - 180.0).max(200.0));
-                        if copy_well(
-                            ui,
-                            palette,
-                            "Bearer Access Token",
-                            display_tok,
-                            &snap.bearer_token,
-                        ) {
-                            app.show_toast("Copied Bearer Token", Tone::Success);
+                let mut toggle_reveal = false;
+                let mut rotate_tok = false;
+                let reveal_label = if app.reveal_token { "Hide" } else { "Reveal" };
+                if copy_well_with_actions(
+                    ui,
+                    palette,
+                    "Bearer Access Token",
+                    display_tok,
+                    &snap.bearer_token,
+                    |ui| {
+                        if danger_button(ui, palette, "Rotate").clicked() {
+                            rotate_tok = true;
                         }
-                    });
-                    if secondary_button(
-                        ui,
-                        palette,
-                        if app.reveal_token { "Hide" } else { "Reveal" },
-                    )
-                    .clicked()
-                    {
-                        app.reveal_token = !app.reveal_token;
-                    }
-                    if danger_button(ui, palette, "Rotate").clicked() {
-                        match app.controller.rotate_bearer_token() {
-                            Ok(_) => app.show_toast("Rotated Bearer token", Tone::Warning),
-                            Err(e) => app.show_toast(e.to_string(), Tone::Danger),
+                        if secondary_button(ui, palette, reveal_label).clicked() {
+                            toggle_reveal = true;
                         }
+                    },
+                ) {
+                    app.show_toast("Copied Bearer Token", Tone::Success);
+                }
+                if toggle_reveal {
+                    app.reveal_token = !app.reveal_token;
+                }
+                if rotate_tok {
+                    match app.controller.rotate_bearer_token() {
+                        Ok(_) => app.show_toast("Rotated Bearer token", Tone::Warning),
+                        Err(e) => app.show_toast(e.to_string(), Tone::Danger),
                     }
-                });
+                }
             }
             ConnectTab::Stdio => {
                 let exe_hint = std::env::current_exe()
@@ -830,7 +941,8 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
 
     for repo in &snap.repos {
         card(ui, palette, |ui| {
-            // Top row: Icon tile + alias + path on left; 1-click Segmented Tier Control on right
+            let narrow = ui.available_width() < 600.0;
+            // Top row: Icon tile + alias + path; segmented tier right-aligned or stacked when narrow
             ui.horizontal(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                 ui.painter().rect_filled(
@@ -861,32 +973,61 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
                             status_chip(ui, palette, "PAUSED", Tone::Danger);
                         }
                     });
-                    ui.label(
-                        TextRole::MonoSmall
-                            .text(clean_display_path(&repo.path))
-                            .color(palette.text_muted),
+                    ui.add(
+                        egui::Label::new(
+                            TextRole::MonoSmall
+                                .text(clean_display_path(&repo.path))
+                                .color(palette.text_muted),
+                        )
+                        .wrap(),
                     );
                 });
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut tier = repo.tier;
-                    if segmented_control(
-                        ui,
-                        palette,
-                        &mut tier,
-                        &[
-                            (PermissionTier::ReadOnly, "Read-Only"),
-                            (PermissionTier::Dev, "Dev"),
-                            (PermissionTier::Full, "Full"),
-                        ],
-                    ) {
-                        let _ =
-                            app.controller
-                                .update_repo(&repo.name, None, Some(tier), None, None);
-                        app.show_toast(format!("{} -> {tier}", repo.name), Tone::Primary);
-                    }
-                });
+                if !narrow {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut tier = repo.tier;
+                        if segmented_control(
+                            ui,
+                            palette,
+                            &mut tier,
+                            &[
+                                (PermissionTier::ReadOnly, "Read-Only"),
+                                (PermissionTier::Dev, "Dev"),
+                                (PermissionTier::Full, "Full"),
+                            ],
+                        ) {
+                            let _ = app.controller.update_repo(
+                                &repo.name,
+                                None,
+                                Some(tier),
+                                None,
+                                None,
+                            );
+                            app.show_toast(format!("{} -> {tier}", repo.name), Tone::Primary);
+                        }
+                    });
+                }
             });
+
+            if narrow {
+                ui.add_space(space::SM);
+                let mut tier = repo.tier;
+                if segmented_control(
+                    ui,
+                    palette,
+                    &mut tier,
+                    &[
+                        (PermissionTier::ReadOnly, "Read-Only"),
+                        (PermissionTier::Dev, "Dev"),
+                        (PermissionTier::Full, "Full"),
+                    ],
+                ) {
+                    let _ = app
+                        .controller
+                        .update_repo(&repo.name, None, Some(tier), None, None);
+                    app.show_toast(format!("{} -> {tier}", repo.name), Tone::Primary);
+                }
+            }
 
             ui.add_space(space::MD);
             divider(ui, palette);
@@ -1293,12 +1434,14 @@ pub fn settings(
 
     card(ui, palette, |ui| {
         ui.horizontal(|ui| {
-            section_header(
-                ui,
-                palette,
-                "Toolchain Doctor",
-                Some("Health checks for local CLI tools used by LocalForge."),
-            );
+            ui.vertical(|ui| {
+                section_header(
+                    ui,
+                    palette,
+                    "Toolchain Doctor",
+                    Some("Health checks for local CLI tools used by LocalForge."),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary_button(ui, palette, "Re-check").clicked() {
                     app.refresh_doctor(ctx);
