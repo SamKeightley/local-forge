@@ -1,30 +1,33 @@
-//! Top-level `eframe::App` state, embedded Tokio runtime, and navigation shell.
+//! Top-level `eframe::App` state, embedded Tokio runtime, and architectural navigation shell.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
+use egui::{Align, CornerRadius, Frame, Layout, Margin, Sense, Stroke, Vec2, vec2};
 use localforge_core::{AuditOutcome, PermissionTier, TunnelConfig, TunnelKind};
 use localforge_server::{
     BridgeController, BridgePhase, BridgeSnapshot, ProbeResult, ToolCheck, probe_mcp_endpoint,
     run_toolchain_doctor,
 };
 use localforge_ui::{
-    Palette, ThemeMode, Tone, apply_theme, danger_button, nav_item, primary_button,
-    secondary_button, space, status_chip,
+    BRAND_BLUE, Icon, Palette, TextRole, ThemeMode, Tone, apply_theme, danger_button, divider,
+    install_fonts, nav_item, primary_button, secondary_button, space, status_dot,
 };
 
 use crate::views;
 
+/// Maximum comfortable reading width for the centered main canvas.
+const MAX_CONTENT_WIDTH: f32 = 940.0;
+
 /// Primary navigation sections in the desktop sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
-    /// Live bridge hero banner, credentials, and KPIs.
+    /// Live bridge hero banner, setup checklist, KPIs, and Quick Connect.
     Overview,
     /// Interactive approval queue for mutating agent tool calls.
     Approvals,
-    /// Repository registration, tiers, and safety switches.
+    /// Repository registration, segmented permission tiers, and animated safety switches.
     Repositories,
     /// Live searchable audit trail of every agent tool invocation.
     Activity,
@@ -34,10 +37,10 @@ pub enum NavTab {
     Settings,
 }
 
-/// Quick-Connect tab shown on the Overview screen.
+/// Quick-Connect mode shown on the Overview screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectTab {
-    /// Cloud web chat connectors (Claude, `ChatGPT`, Gemini custom connectors via OAuth 2.1).
+    /// Cloud web chat connectors (Gemini, Claude, `ChatGPT` via OAuth 2.1).
     WebChat,
     /// Gemini CLI / IDE HTTP JSON config.
     CliHttp,
@@ -73,6 +76,8 @@ impl AuditFilter {
 /// Editable form state for registering a new local repository.
 #[derive(Debug, Default)]
 pub struct AddRepoForm {
+    /// Whether the inline Add Repository drawer is expanded.
+    pub open: bool,
     /// Repository alias.
     pub name: String,
     /// Local filesystem directory path.
@@ -125,7 +130,7 @@ pub struct LocalForgeApp {
     pub tab: NavTab,
     /// Whether the persistent Bearer token is revealed in plaintext.
     pub reveal_token: bool,
-    /// Draft inputs for the Add Repository card.
+    /// Draft inputs for the Add Repository drawer.
     pub add_repo: AddRepoForm,
     /// Filter for the Activity tab.
     pub audit_filter: AuditFilter,
@@ -146,8 +151,8 @@ pub struct LocalForgeApp {
 }
 
 impl LocalForgeApp {
-    /// Initializes the embedded Tokio runtime, loads `config.toml`, launches
-    /// the background bridge automatically, and configures the initial theme.
+    /// Initializes native fonts, loads `config.toml`, launches the background
+    /// bridge automatically, and configures the initial Smoked Gunmetal theme.
     ///
     /// # Errors
     ///
@@ -172,10 +177,10 @@ impl LocalForgeApp {
             timeout_secs: snap.config.commands.timeout_secs.to_string(),
         };
 
+        install_fonts(&cc.egui_ctx);
         let theme = ThemeMode::Dark;
         apply_theme(&cc.egui_ctx, theme.palette());
 
-        // Auto-start the bridge immediately so the app is ready in 1 click (zero friction).
         let start_ctrl = controller.clone();
         let ctx_for_start = cc.egui_ctx.clone();
         runtime.spawn(async move {
@@ -201,6 +206,7 @@ impl LocalForgeApp {
             tab: NavTab::Overview,
             reveal_token: false,
             add_repo: AddRepoForm {
+                open: false,
                 tier: PermissionTier::Dev,
                 ..AddRepoForm::default()
             },
@@ -323,61 +329,61 @@ impl LocalForgeApp {
     fn render_sidebar(&mut self, ctx: &egui::Context, palette: Palette, snap: &BridgeSnapshot) {
         egui::SidePanel::left("localforge_sidebar")
             .resizable(false)
-            .exact_width(228.0)
+            .exact_width(240.0)
             .frame(
                 Frame::NONE
                     .fill(palette.surface)
                     .stroke(Stroke::new(1.0_f32, palette.border))
-                    .inner_margin(Margin::same(14)),
+                    .inner_margin(Margin::symmetric(14, 18)),
             )
             .show(ctx, |ui| {
-                // Brand header
+                // Brand mark
                 ui.horizontal(|ui| {
-                    Frame::NONE
-                        .fill(palette.primary)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(9, 6))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("LF")
-                                    .strong()
-                                    .size(14.0)
-                                    .color(palette.on_primary),
-                            );
-                        });
+                    let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(badge_rect, CornerRadius::same(10), BRAND_BLUE);
+                    Icon::Sparkle.paint(
+                        ui.painter(),
+                        badge_rect.center(),
+                        18.0,
+                        egui::Color32::WHITE,
+                    );
+                    ui.add_space(4.0);
                     ui.vertical(|ui| {
+                        ui.label(TextRole::Section.text("LocalForge").color(palette.text));
                         ui.label(
-                            RichText::new("LocalForge")
-                                .strong()
-                                .size(16.0)
-                                .color(palette.text),
-                        );
-                        ui.label(
-                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .size(11.0)
+                            TextRole::Caption
+                                .text(format!("v{} · MCP Bridge", env!("CARGO_PKG_VERSION")))
                                 .color(palette.text_faint),
                         );
                     });
                 });
 
-                ui.add_space(space::SM);
-                let (phase_label, phase_tone) = match &snap.phase {
-                    BridgePhase::Running => ("Bridge Online", Tone::Success),
-                    BridgePhase::Starting => ("Starting Tunnel…", Tone::Warning),
-                    BridgePhase::Stopped => ("Bridge Stopped", Tone::Neutral),
-                    BridgePhase::Error(_) => ("Bridge Error", Tone::Danger),
-                };
-                status_chip(ui, palette, phase_label, phase_tone);
-
                 ui.add_space(space::LG);
+                ui.label(
+                    TextRole::Caption
+                        .text("WORKSPACE")
+                        .color(palette.text_faint),
+                );
+                ui.add_space(6.0);
 
-                if nav_item(ui, palette, "Overview", None, self.tab == NavTab::Overview).clicked() {
-                    self.tab = NavTab::Overview;
-                }
-                ui.add_space(4.0);
                 if nav_item(
                     ui,
                     palette,
+                    Icon::Overview,
+                    "Overview",
+                    None,
+                    self.tab == NavTab::Overview,
+                )
+                .clicked()
+                {
+                    self.tab = NavTab::Overview;
+                }
+                ui.add_space(3.0);
+                if nav_item(
+                    ui,
+                    palette,
+                    Icon::Shield,
                     "Approvals",
                     Some((snap.pending_approvals.len(), Tone::Warning)),
                     self.tab == NavTab::Approvals,
@@ -386,10 +392,11 @@ impl LocalForgeApp {
                 {
                     self.tab = NavTab::Approvals;
                 }
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 if nav_item(
                     ui,
                     palette,
+                    Icon::Folder,
                     "Repositories",
                     Some((snap.repos.len(), Tone::Primary)),
                     self.tab == NavTab::Repositories,
@@ -398,23 +405,29 @@ impl LocalForgeApp {
                 {
                     self.tab = NavTab::Repositories;
                 }
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 if nav_item(
                     ui,
                     palette,
+                    Icon::Activity,
                     "Activity",
-                    Some((snap.recent_audit.len(), Tone::Neutral)),
+                    None,
                     self.tab == NavTab::Activity,
                 )
                 .clicked()
                 {
                     self.tab = NavTab::Activity;
                 }
-                ui.add_space(4.0);
+
+                ui.add_space(space::MD);
+                ui.label(TextRole::Caption.text("SYSTEM").color(palette.text_faint));
+                ui.add_space(6.0);
+
                 let connected = snap.sessions.len() + snap.oauth_clients.len();
                 if nav_item(
                     ui,
                     palette,
+                    Icon::Link,
                     "Clients & Auth",
                     Some((connected, Tone::Success)),
                     self.tab == NavTab::Clients,
@@ -423,10 +436,11 @@ impl LocalForgeApp {
                 {
                     self.tab = NavTab::Clients;
                 }
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 if nav_item(
                     ui,
                     palette,
+                    Icon::Settings,
                     "Settings & Doctor",
                     None,
                     self.tab == NavTab::Settings,
@@ -436,45 +450,89 @@ impl LocalForgeApp {
                     self.tab = NavTab::Settings;
                 }
 
-                // Bottom footer controls pinned to bottom of sidebar
+                // Bottom footer: compact Bridge Power Card + Theme toggle
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.add_space(4.0);
-                    let theme_label = match self.theme {
-                        ThemeMode::Dark => "Switch to Light Theme",
-                        ThemeMode::Light => "Switch to Dark Theme",
+                    // Theme row
+                    let (theme_icon, theme_text) = match self.theme {
+                        ThemeMode::Dark => (Icon::Sun, "Light Appearance"),
+                        ThemeMode::Light => (Icon::Moon, "Dark Appearance"),
                     };
-                    if ui
-                        .add_sized(
-                            Vec2::new(ui.available_width(), 34.0),
-                            egui::Button::new(RichText::new(theme_label).color(palette.text))
-                                .fill(palette.surface_raised)
-                                .stroke(Stroke::new(1.0_f32, palette.border))
-                                .corner_radius(CornerRadius::same(8)),
-                        )
-                        .clicked()
-                    {
+                    let desired = vec2(ui.available_width(), 34.0);
+                    let (t_rect, t_resp) = ui.allocate_exact_size(desired, Sense::click());
+                    let t_bg = if t_resp.hovered() {
+                        palette.surface_raised
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    ui.painter()
+                        .rect_filled(t_rect, CornerRadius::same(8), t_bg);
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(t_rect.shrink2(vec2(10.0, 0.0)))
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    let (ir, _) = child.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    theme_icon.paint(child.painter(), ir.center(), 15.0, palette.text_muted);
+                    child.add_space(6.0);
+                    child.label(
+                        TextRole::BodySmall
+                            .text(theme_text)
+                            .color(palette.text_muted),
+                    );
+                    if t_resp.clicked() {
                         self.theme = self.theme.toggled();
                         apply_theme(ctx, self.theme.palette());
                     }
 
                     ui.add_space(space::SM);
-                    match snap.phase {
-                        BridgePhase::Running => {
-                            if danger_button(ui, palette, "Stop Bridge").clicked() {
-                                self.stop_bridge(ctx);
-                                self.show_toast("Stopping LocalForge bridge", Tone::Warning);
+                    divider(ui, palette);
+                    ui.add_space(space::SM);
+
+                    // Compact Bridge Status & Power Card
+                    Frame::NONE
+                        .fill(palette.surface_sunken)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            let (phase_label, phase_tone) = match &snap.phase {
+                                BridgePhase::Running => ("ONLINE", Tone::Success),
+                                BridgePhase::Starting => ("STARTING…", Tone::Warning),
+                                BridgePhase::Stopped => ("OFFLINE", Tone::Neutral),
+                                BridgePhase::Error(_) => ("ERROR", Tone::Danger),
+                            };
+                            status_dot(ui, palette, phase_tone, phase_label);
+                            ui.add_space(4.0);
+                            ui.label(
+                                TextRole::MonoSmall
+                                    .text(snap.tunnel_kind.to_string())
+                                    .color(palette.text_muted),
+                            );
+                            ui.add_space(space::SM);
+                            match snap.phase {
+                                BridgePhase::Running => {
+                                    if danger_button(ui, palette, "Stop Bridge").clicked() {
+                                        self.stop_bridge(ctx);
+                                        self.show_toast(
+                                            "Stopping LocalForge bridge",
+                                            Tone::Warning,
+                                        );
+                                    }
+                                }
+                                BridgePhase::Starting => {
+                                    let _ = secondary_button(ui, palette, "Negotiating…");
+                                }
+                                BridgePhase::Stopped | BridgePhase::Error(_) => {
+                                    if primary_button(ui, palette, "Start Bridge").clicked() {
+                                        self.start_bridge(ctx);
+                                        self.show_toast(
+                                            "Starting LocalForge bridge",
+                                            Tone::Primary,
+                                        );
+                                    }
+                                }
                             }
-                        }
-                        BridgePhase::Starting => {
-                            let _ = secondary_button(ui, palette, "Starting…");
-                        }
-                        BridgePhase::Stopped | BridgePhase::Error(_) => {
-                            if primary_button(ui, palette, "Start Bridge").clicked() {
-                                self.start_bridge(ctx);
-                                self.show_toast("Starting LocalForge bridge", Tone::Primary);
-                            }
-                        }
-                    }
+                        });
                 });
             });
     }
@@ -489,15 +547,15 @@ impl LocalForgeApp {
         }
         let (fg, bg) = toast.tone.colors(palette);
         egui::Area::new(egui::Id::new("localforge_toast"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-22.0, -22.0))
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(bg)
                     .stroke(Stroke::new(1.0_f32, fg))
                     .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(14, 10))
+                    .inner_margin(Margin::symmetric(16, 10))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(&toast.message).strong().color(fg));
+                        ui.label(TextRole::LabelStrong.text(&toast.message).color(fg));
                     });
             });
     }
@@ -505,8 +563,6 @@ impl LocalForgeApp {
 
 impl eframe::App for LocalForgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Poll snapshot periodically so incoming cloud agent calls and approval requests
-        // appear immediately even when the desktop window is idle.
         ctx.request_repaint_after(Duration::from_millis(250));
 
         let palette = self.theme.palette();
@@ -518,18 +574,45 @@ impl eframe::App for LocalForgeApp {
             .frame(
                 Frame::NONE
                     .fill(palette.bg)
-                    .inner_margin(Margin::symmetric(24, 20)),
+                    .inner_margin(Margin::symmetric(28, 24)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.tab {
-                        NavTab::Overview => views::overview(self, ui, ctx, palette, &snap),
-                        NavTab::Approvals => views::approvals(self, ui, palette, &snap),
-                        NavTab::Repositories => views::repositories(self, ui, palette, &snap),
-                        NavTab::Activity => views::activity(self, ui, palette, &snap),
-                        NavTab::Clients => views::clients(self, ui, palette, &snap),
-                        NavTab::Settings => views::settings(self, ui, ctx, palette, &snap),
+                    .show(ui, |ui| {
+                        let avail = ui.available_width();
+                        let width = avail.min(MAX_CONTENT_WIDTH);
+                        let left_pad = ((avail - width) * 0.5).max(0.0);
+
+                        ui.horizontal(|ui| {
+                            if left_pad > 0.0 {
+                                ui.add_space(left_pad);
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                match self.tab {
+                                    NavTab::Overview => {
+                                        views::overview(self, ui, ctx, palette, &snap);
+                                    }
+                                    NavTab::Approvals => {
+                                        views::approvals(self, ui, palette, &snap);
+                                    }
+                                    NavTab::Repositories => {
+                                        views::repositories(self, ui, palette, &snap);
+                                    }
+                                    NavTab::Activity => {
+                                        views::activity(self, ui, palette, &snap);
+                                    }
+                                    NavTab::Clients => {
+                                        views::clients(self, ui, palette, &snap);
+                                    }
+                                    NavTab::Settings => {
+                                        views::settings(self, ui, ctx, palette, &snap);
+                                    }
+                                }
+                                ui.add_space(space::XL);
+                            });
+                        });
                     });
             });
 
@@ -537,7 +620,6 @@ impl eframe::App for LocalForgeApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Ensure any running cloudflared / tailscale tunnel subprocess is terminated cleanly.
         self.runtime.block_on(self.controller.stop());
     }
 }
