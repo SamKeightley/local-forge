@@ -48,6 +48,10 @@ pub fn build_mcp_router(state: AppState) -> Router {
             "/.well-known/oauth-authorization-server",
             get(authorization_server_metadata),
         )
+        .route(
+            "/.well-known/openid-configuration",
+            get(authorization_server_metadata),
+        )
         .route("/oauth/register", post(oauth_register))
         .route(
             "/oauth/authorize",
@@ -255,6 +259,8 @@ struct TokenForm {
     #[serde(default)]
     client_id: Option<String>,
     #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
     redirect_uri: Option<String>,
     #[serde(default)]
     code_verifier: Option<String>,
@@ -262,27 +268,49 @@ struct TokenForm {
     refresh_token: Option<String>,
 }
 
-async fn oauth_token(State(state): State<AppState>, Form(form): Form<TokenForm>) -> Response {
+async fn oauth_token(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
+    let form: TokenForm = if let Ok(parsed) = serde_urlencoded::from_str::<TokenForm>(&body) {
+        parsed
+    } else if let Ok(parsed) = serde_json::from_str::<TokenForm>(&body) {
+        parsed
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "error_description": "token request body must be form-urlencoded or JSON",
+            })),
+        )
+            .into_response();
+    };
+
+    let (basic_id, basic_secret) = extract_basic_auth(&headers);
+    let effective_client_id = form.client_id.or(basic_id);
+    let effective_client_secret = form.client_secret.or(basic_secret);
+
     let result = match form.grant_type.as_str() {
         "authorization_code" => {
-            let (Some(code), Some(client_id), Some(redirect_uri), Some(code_verifier)) = (
+            let (Some(code), Some(client_id), Some(redirect_uri)) = (
                 form.code.as_deref(),
-                form.client_id.as_deref(),
+                effective_client_id.as_deref(),
                 form.redirect_uri.as_deref(),
-                form.code_verifier.as_deref(),
             ) else {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({
                         "error": "invalid_request",
-                        "error_description": "code, client_id, redirect_uri, and code_verifier are required",
+                        "error_description": "code, client_id, and redirect_uri are required",
                     })),
                 )
                     .into_response();
             };
-            state
-                .auth
-                .exchange_authorization_code(code, client_id, redirect_uri, code_verifier)
+            state.auth.exchange_authorization_code(
+                code,
+                client_id,
+                effective_client_secret.as_deref(),
+                redirect_uri,
+                form.code_verifier.as_deref(),
+            )
         }
         "refresh_token" => {
             let Some(refresh) = form.refresh_token.as_deref() else {
@@ -297,7 +325,7 @@ async fn oauth_token(State(state): State<AppState>, Form(form): Form<TokenForm>)
             };
             state
                 .auth
-                .exchange_refresh_token(refresh, form.client_id.as_deref())
+                .exchange_refresh_token(refresh, effective_client_id.as_deref())
         }
         other => Err(localforge_auth::AuthError::UnsupportedGrantType(
             other.to_owned(),
@@ -315,6 +343,32 @@ async fn oauth_token(State(state): State<AppState>, Form(form): Form<TokenForm>)
         )
             .into_response(),
     }
+}
+
+fn extract_basic_auth(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+    let Some(raw) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return (None, None);
+    };
+    let Some(encoded) = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))
+    else {
+        return (None, None);
+    };
+    let Ok(bytes) =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded.trim())
+    else {
+        return (None, None);
+    };
+    let Ok(decoded) = String::from_utf8(bytes) else {
+        return (None, None);
+    };
+    decoded.split_once(':').map_or((None, None), |(id, sec)| {
+        (Some(id.to_owned()), Some(sec.to_owned()))
+    })
 }
 
 async fn mcp_post(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {

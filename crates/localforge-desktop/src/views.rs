@@ -10,7 +10,7 @@ use localforge_ui::{
     hero_card, primary_button, secondary_button, section_header, space, stat_tile, status_chip,
 };
 
-use crate::app::{AuditFilter, LocalForgeApp, NavTab};
+use crate::app::{AuditFilter, ConnectTab, LocalForgeApp, NavTab};
 
 /// Renders the **Overview** screen with the brand-gradient hero banner, KPI tiles,
 /// credentials, and recent agent activity preview.
@@ -67,6 +67,19 @@ pub fn overview(
                 }
 
                 ui.add_space(space::SM);
+                if snap.phase == BridgePhase::Running {
+                    let test_btn =
+                        egui::Button::new(RichText::new("Test Connection").color(ON_GRADIENT))
+                            .fill(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 60))
+                            .stroke(Stroke::new(1.0_f32, ON_GRADIENT.gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(egui::vec2(0.0, 38.0));
+                    if ui.add(test_btn).clicked() {
+                        app.run_probe(ctx, snap.mcp_url.clone(), snap.bearer_token.clone());
+                        app.show_toast("Testing live MCP endpoint…", Tone::Primary);
+                    }
+                    ui.add_space(space::SM);
+                }
                 match snap.phase {
                     BridgePhase::Running => {
                         let stop_btn = egui::Button::new(RichText::new("Stop").color(ON_GRADIENT))
@@ -108,6 +121,59 @@ pub fn overview(
             &format!("Tunnel notice (running on localhost HTTP): {warn}"),
             Tone::Warning,
         );
+    }
+
+    if let Some(probe) = app.probe_result.lock().ok().and_then(|g| g.clone()) {
+        ui.add_space(space::MD);
+        alert_banner(
+            ui,
+            palette,
+            &probe.detail,
+            if probe.ok {
+                Tone::Success
+            } else {
+                Tone::Danger
+            },
+        );
+    }
+
+    if snap.repos.is_empty() {
+        ui.add_space(space::MD);
+        card(ui, palette, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Add your first local repository")
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.label(
+                        RichText::new("Pick any local Git repo folder so cloud agents can read, edit, run tests, and create PRs.")
+                            .size(12.5)
+                            .color(palette.text_muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, palette, "Browse & Add Folder…").clicked()
+                        && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                    {
+                        let alias = derive_alias(&folder);
+                        match app.controller.add_repo(
+                            alias.clone(),
+                            folder,
+                            PermissionTier::Dev,
+                            None,
+                        ) {
+                            Ok(_) => app.show_toast(
+                                format!("Added repository '{alias}' (dev tier)"),
+                                Tone::Success,
+                            ),
+                            Err(err) => app.show_toast(err.to_string(), Tone::Danger),
+                        }
+                    }
+                });
+            });
+        });
     }
 
     // Pending approvals fast callout
@@ -175,80 +241,198 @@ pub fn overview(
         );
     });
 
-    // 3. Connection & Auth credentials card
+    // 3. Quick Connect & Authentication card
     ui.add_space(space::LG);
     card(ui, palette, |ui| {
-        section_header(
-            ui,
-            palette,
-            "Connection & Authentication",
-            Some(
-                "Paste the MCP URL into Claude or ChatGPT (OAuth 2.1) or use the Bearer token for direct clients.",
-            ),
-        );
+        ui.horizontal(|ui| {
+            section_header(
+                ui,
+                palette,
+                "Quick Connect",
+                Some("Everything you need to connect cloud chat UIs, Gemini CLI, or local IDE agents."),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (tab, label) in [
+                    (ConnectTab::Stdio, "Local stdio"),
+                    (ConnectTab::CliHttp, "Gemini CLI / IDE"),
+                    (ConnectTab::WebChat, "Web Chat (OAuth)"),
+                ] {
+                    let resp = if app.connect_tab == tab {
+                        primary_button(ui, palette, label)
+                    } else {
+                        secondary_button(ui, palette, label)
+                    };
+                    if resp.clicked() {
+                        app.connect_tab = tab;
+                    }
+                }
+            });
+        });
         ui.add_space(space::MD);
 
-        if copy_well(
-            ui,
-            palette,
-            "MCP Streamable HTTP Endpoint",
-            &snap.mcp_url,
-            &snap.mcp_url,
-        ) {
-            app.show_toast("Copied MCP Endpoint URL", Tone::Success);
+        match app.connect_tab {
+            ConnectTab::WebChat => {
+                if copy_well(
+                    ui,
+                    palette,
+                    "1. Paste this MCP Server URL into Gemini / Claude / ChatGPT",
+                    &snap.mcp_url,
+                    &snap.mcp_url,
+                ) {
+                    app.show_toast("Copied MCP Endpoint URL", Tone::Success);
+                }
+
+                ui.add_space(space::SM);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width((ui.available_width() - 100.0).max(200.0));
+                        if copy_well(
+                            ui,
+                            palette,
+                            "2. Enter this Pairing Code on the OAuth browser consent screen",
+                            &snap.pairing_code,
+                            &snap.pairing_code,
+                        ) {
+                            app.show_toast("Copied Pairing Code", Tone::Success);
+                        }
+                    });
+                    if secondary_button(ui, palette, "Rotate").clicked() {
+                        let _ = app.controller.rotate_pairing_code();
+                        app.show_toast("Rotated OAuth pairing code", Tone::Primary);
+                    }
+                });
+
+                ui.add_space(space::SM);
+                let toggle_label = if app.show_manual_oauth {
+                    "Hide Manual OAuth Client ID / Secret"
+                } else {
+                    "Need Manual OAuth Client ID / Secret? (if connector doesn't auto-register)"
+                };
+                if secondary_button(ui, palette, toggle_label).clicked() {
+                    app.show_manual_oauth = !app.show_manual_oauth;
+                }
+                if app.show_manual_oauth {
+                    ui.add_space(space::SM);
+                    if copy_well(
+                        ui,
+                        palette,
+                        "Manual OAuth Client ID",
+                        &snap.manual_client_id,
+                        &snap.manual_client_id,
+                    ) {
+                        app.show_toast("Copied OAuth Client ID", Tone::Success);
+                    }
+                    ui.add_space(space::XS);
+                    if copy_well(
+                        ui,
+                        palette,
+                        "Manual OAuth Client Secret",
+                        &snap.manual_client_secret,
+                        &snap.manual_client_secret,
+                    ) {
+                        app.show_toast("Copied OAuth Client Secret", Tone::Success);
+                    }
+                }
+            }
+            ConnectTab::CliHttp => {
+                let snippet = format!(
+                    "{{\n  \"mcpServers\": {{\n    \"localforge\": {{\n      \"httpUrl\": \"{}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
+                    snap.mcp_url, snap.bearer_token
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Paste into ~/.gemini/settings.json or your IDE MCP settings:",
+                        )
+                        .size(12.5)
+                        .color(palette.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(ui, palette, "Copy JSON Config").clicked() {
+                            ctx.copy_text(snippet.clone());
+                            app.show_toast("Copied HTTP MCP JSON config", Tone::Success);
+                        }
+                    });
+                });
+                ui.add_space(space::SM);
+                let masked = "••••••••••••••••••••••••••••••••";
+                let display_tok = if app.reveal_token {
+                    snap.bearer_token.as_str()
+                } else {
+                    masked
+                };
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width((ui.available_width() - 185.0).max(200.0));
+                        if copy_well(
+                            ui,
+                            palette,
+                            "Persistent Bearer Token",
+                            display_tok,
+                            &snap.bearer_token,
+                        ) {
+                            app.show_toast("Copied Bearer Token", Tone::Success);
+                        }
+                    });
+                    let eye_label = if app.reveal_token { "Hide" } else { "Reveal" };
+                    if secondary_button(ui, palette, eye_label).clicked() {
+                        app.reveal_token = !app.reveal_token;
+                    }
+                    if danger_button(ui, palette, "Rotate").clicked() {
+                        match app.controller.rotate_bearer_token() {
+                            Ok(_) => {
+                                app.show_toast("Rotated and saved Bearer token", Tone::Warning);
+                            }
+                            Err(e) => {
+                                app.show_toast(format!("Token rotate failed: {e}"), Tone::Danger);
+                            }
+                        }
+                    }
+                });
+            }
+            ConnectTab::Stdio => {
+                let exe_hint = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| {
+                        p.parent().map(|d| {
+                            d.join(if cfg!(windows) {
+                                "localforge.exe"
+                            } else {
+                                "localforge"
+                            })
+                        })
+                    })
+                    .map_or_else(|| "localforge".to_owned(), |p| p.display().to_string());
+                let escaped_exe = exe_hint.replace('\\', "\\\\");
+                let snippet = format!(
+                    "{{\n  \"mcpServers\": {{\n    \"localforge\": {{\n      \"command\": \"{escaped_exe}\",\n      \"args\": [\"stdio\"]\n    }}\n  }}\n}}"
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Zero-port local stdio mode for Gemini CLI, Claude Desktop, or IDEs:",
+                        )
+                        .size(12.5)
+                        .color(palette.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(ui, palette, "Copy stdio JSON").clicked() {
+                            ctx.copy_text(snippet.clone());
+                            app.show_toast("Copied stdio MCP JSON config", Tone::Success);
+                        }
+                    });
+                });
+                ui.add_space(space::SM);
+                Frame::NONE
+                    .fill(palette.surface_sunken)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&snippet).monospace().size(12.0));
+                    });
+            }
         }
-
-        ui.add_space(space::SM);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_min_width((ui.available_width() - 100.0).max(200.0));
-                if copy_well(
-                    ui,
-                    palette,
-                    "OAuth Browser Pairing Code",
-                    &snap.pairing_code,
-                    &snap.pairing_code,
-                ) {
-                    app.show_toast("Copied Pairing Code", Tone::Success);
-                }
-            });
-            if secondary_button(ui, palette, "Rotate").clicked() {
-                let _ = app.controller.rotate_pairing_code();
-                app.show_toast("Rotated OAuth pairing code", Tone::Primary);
-            }
-        });
-
-        ui.add_space(space::SM);
-        let masked = "••••••••••••••••••••••••••••••••";
-        let display_tok = if app.reveal_token {
-            snap.bearer_token.as_str()
-        } else {
-            masked
-        };
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_min_width((ui.available_width() - 185.0).max(200.0));
-                if copy_well(
-                    ui,
-                    palette,
-                    "Persistent Bearer Token",
-                    display_tok,
-                    &snap.bearer_token,
-                ) {
-                    app.show_toast("Copied Bearer Token", Tone::Success);
-                }
-            });
-            let eye_label = if app.reveal_token { "Hide" } else { "Reveal" };
-            if secondary_button(ui, palette, eye_label).clicked() {
-                app.reveal_token = !app.reveal_token;
-            }
-            if danger_button(ui, palette, "Rotate").clicked() {
-                match app.controller.rotate_bearer_token() {
-                    Ok(_) => app.show_toast("Rotated and saved Bearer token", Tone::Warning),
-                    Err(e) => app.show_toast(format!("Token rotate failed: {e}"), Tone::Danger),
-                }
-            }
-        });
 
         if let Some(dash_url) = &snap.dashboard_url {
             ui.add_space(space::SM);

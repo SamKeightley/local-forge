@@ -18,7 +18,8 @@ pub mod mcp_http;
 pub mod state;
 
 pub use controller::{
-    BridgeController, BridgePhase, BridgeSnapshot, ToolCheck, run_toolchain_doctor,
+    BridgeController, BridgePhase, BridgeSnapshot, ProbeResult, ToolCheck, probe_mcp_endpoint,
+    run_toolchain_doctor,
 };
 pub use dashboard::build_dashboard_router;
 pub use mcp_http::build_mcp_router;

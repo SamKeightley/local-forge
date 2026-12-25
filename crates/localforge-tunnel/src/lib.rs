@@ -8,8 +8,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod provision;
+
 use std::process::Stdio;
 use std::time::Duration;
+
+pub use provision::{
+    find_existing_cloudflared, install_managed_cloudflared, managed_cloudflared_path,
+    resolve_or_install_cloudflared,
+};
 
 use localforge_core::{TunnelConfig, TunnelKind};
 use regex::Regex;
@@ -91,7 +98,7 @@ impl ActiveTunnel {
 pub async fn start_tunnel(config: &TunnelConfig, local_port: u16) -> TunnelResult<ActiveTunnel> {
     match config.kind {
         TunnelKind::CloudflareQuick => start_cloudflare_quick(config, local_port).await,
-        TunnelKind::CloudflareNamed => start_cloudflare_named(config),
+        TunnelKind::CloudflareNamed => start_cloudflare_named(config).await,
         TunnelKind::TailscaleFunnel => start_tailscale_funnel(config, local_port).await,
         TunnelKind::None => Ok(start_direct(config, local_port)),
     }
@@ -119,16 +126,12 @@ async fn start_cloudflare_quick(
     config: &TunnelConfig,
     local_port: u16,
 ) -> TunnelResult<ActiveTunnel> {
-    let bin = config
-        .cloudflared_bin
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("cloudflared");
+    let bin = resolve_or_install_cloudflared(config.cloudflared_bin.as_deref()).await?;
 
     let target = format!("http://127.0.0.1:{local_port}");
-    info!(binary = bin, target = %target, "Starting Cloudflare Quick Tunnel (zero-account)");
+    info!(binary = %bin.display(), target = %target, "Starting Cloudflare Quick Tunnel (zero-account)");
 
-    let mut child = Command::new(bin)
+    let mut child = Command::new(&bin)
         .args(["tunnel", "--no-autoupdate", "--url", &target])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -138,8 +141,8 @@ async fn start_cloudflare_quick(
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 TunnelError::BinaryNotFound {
-                    binary: bin.to_owned(),
-                    hint: "Install cloudflared (Windows: `winget install Cloudflare.cloudflared`, macOS: `brew install cloudflared`) or run with `--tunnel none`.".to_owned(),
+                    binary: bin.display().to_string(),
+                    hint: "Install cloudflared or run with `--tunnel none`.".to_owned(),
                 }
             } else {
                 TunnelError::ProcessFailed(err.to_string())
@@ -194,12 +197,8 @@ async fn start_cloudflare_quick(
     }
 }
 
-fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTunnel> {
-    let bin = config
-        .cloudflared_bin
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("cloudflared");
+async fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTunnel> {
+    let bin = resolve_or_install_cloudflared(config.cloudflared_bin.as_deref()).await?;
 
     let token = config
         .cloudflare_token
@@ -226,7 +225,7 @@ fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTunnel> {
             )
         })?;
 
-    let mut child = Command::new(bin)
+    let mut child = Command::new(&bin)
         .args(["tunnel", "--no-autoupdate", "run", "--token", &token])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -236,7 +235,7 @@ fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTunnel> {
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 TunnelError::BinaryNotFound {
-                    binary: bin.to_owned(),
+                    binary: bin.display().to_string(),
                     hint: "Install cloudflared from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/".to_owned(),
                 }
             } else {
