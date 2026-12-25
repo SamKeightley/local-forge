@@ -55,7 +55,7 @@ localforge stdio
 
 ## Capabilities Exposed to Agents
 
-### 26 MCP Tools
+### 29 MCP Tools
 - **Discovery & Code Intelligence:** `list_repos`, `list_files` (`.gitignore`-aware), `read_file` (line-ranged), `search_code` (regex, `.gitignore`-aware), `detect_project`
 - **Surgical Editing:** `write_file`, `edit_file` (exact search/replace with ambiguity checks & unified diff output), `multi_edit` (atomic multi-hunk patching), `delete_file`
 - **Testing & Commands:** `run_tests` (auto-detects Rust/Cargo, npm/pnpm/yarn/bun, pytest, Go), `run_command` (allowlisted executables, `full` tier)
