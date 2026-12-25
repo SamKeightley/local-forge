@@ -1,8 +1,12 @@
-//! Reusable `egui` components built on HCI best practices for `LocalForge`.
+//! Reusable `egui` components engineered from the `LocalForge` UI/UX & HCI Playbook.
+//!
+//! Enforces perceptual surface elevation, subtle top-edge specular rim lighting,
+//! concentric corner radii, true rounded-rect GPU gradients, full-surface
+//! hit testing (zero dead zones), and color-vision-deficiency-safe status cues.
 
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Layout, Margin, Rect, Response, RichText, Sense,
-    Stroke, Ui, Vec2, pos2, vec2,
+    Align, Button, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, Response,
+    RichText, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 
 use crate::fonts::TextRole;
@@ -37,6 +41,20 @@ impl Tone {
     }
 }
 
+/// Paints a crisp `1px` specular top-edge highlight inside an elevated container,
+/// inset past its curved corners so it never pokes outside the border radius.
+fn paint_specular_top_rim(painter: &egui::Painter, rect: Rect, corner_r: u8, color: Color32) {
+    let inset = f32::from(corner_r).max(6.0);
+    if rect.width() <= inset * 2.0 {
+        return;
+    }
+    let y = rect.top() + 1.0;
+    painter.line_segment(
+        [pos2(rect.left() + inset, y), pos2(rect.right() - inset, y)],
+        Stroke::new(1.0_f32, color),
+    );
+}
+
 /// Renders a page-level header with crisp typographic hierarchy.
 pub fn page_header(ui: &mut Ui, palette: Palette, title: &str, subtitle: &str) {
     ui.label(TextRole::Title.text(title).color(palette.text));
@@ -53,10 +71,10 @@ pub fn section_header(ui: &mut Ui, palette: Palette, title: &str, subtitle: Opti
     }
 }
 
-/// Renders a standard rounded surface card spanning the full available width
-/// with hairline border and generous padding.
+/// Renders a standard elevated surface card spanning 100% of available width
+/// with hairline border, generous `20 pt` padding, and top-edge specular rim lighting.
 pub fn card<R>(ui: &mut Ui, palette: Palette, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    Frame::NONE
+    let prepared = Frame::NONE
         .fill(palette.surface)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(radius::CARD))
@@ -64,8 +82,14 @@ pub fn card<R>(ui: &mut Ui, palette: Palette, add_contents: impl FnOnce(&mut Ui)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui)
-        })
-        .inner
+        });
+    paint_specular_top_rim(
+        ui.painter(),
+        prepared.response.rect,
+        radius::CARD,
+        palette.specular_top,
+    );
+    prepared.inner
 }
 
 /// Renders a silky-smooth rounded brand-gradient hero card (`BRAND_TEAL` -> `BRAND_BLUE`)
@@ -89,13 +113,12 @@ pub fn hero_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     let shapes = build_rounded_gradient_shapes(full_rect, radius::SHEET);
     ui.painter().set(frame_resp.inner, egui::Shape::Vec(shapes));
 
-    // Safe because the closure always runs exactly once.
+    // Safe because Frame::show always executes its closure exactly once.
     inner_out.unwrap_or_else(|| unreachable_placeholder())
 }
 
 #[allow(clippy::panic)]
 fn unreachable_placeholder<R>() -> R {
-    // Frame::show always invokes its closure once; this branch is statically unreachable.
     loop {
         std::hint::spin_loop();
     }
@@ -112,7 +135,6 @@ fn build_rounded_gradient_shapes(rect: Rect, corner_r: u8) -> Vec<egui::Shape> {
         lerp_color(BRAND_TEAL, BRAND_BLUE, t)
     };
 
-    // Exact mathematical rounded-rectangle perimeter (16 smooth arc segments per corner).
     let segs_per_corner = 16_u8;
     let mut perimeter: Vec<egui::Pos2> = Vec::with_capacity(usize::from(segs_per_corner) * 4 + 4);
     let corners = [
@@ -169,15 +191,26 @@ fn build_rounded_gradient_shapes(rect: Rect, corner_r: u8) -> Vec<egui::Shape> {
         mesh.indices.extend_from_slice(&[0, i + 1, next]);
     }
 
-    vec![
+    let mut shapes = vec![
         egui::Shape::mesh(mesh),
         egui::Shape::rect_stroke(
             rect,
             CornerRadius::same(corner_r),
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
             egui::StrokeKind::Inside,
         ),
-    ]
+    ];
+
+    let inset = f32::from(corner_r).max(8.0);
+    if rect.width() > inset * 2.0 {
+        let y = rect.top() + 1.0;
+        shapes.push(egui::Shape::line_segment(
+            [pos2(rect.left() + inset, y), pos2(rect.right() - inset, y)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 72)),
+        ));
+    }
+
+    shapes
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -188,15 +221,16 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-/// Renders a live semantic status indicator dot with a soft outer halo ring.
+/// Renders a live semantic status indicator dot with soft halo and text label
+/// (redundant CVD-safe color + shape + text cue).
 pub fn status_dot(ui: &mut Ui, palette: Palette, tone: Tone, label: &str) {
     let (fg, _) = tone.colors(palette);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 7.0;
         let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
         ui.painter()
-            .circle_filled(rect.center(), 6.0, fg.gamma_multiply(0.25));
-        ui.painter().circle_filled(rect.center(), 3.6, fg);
+            .circle_filled(rect.center(), 6.0, fg.gamma_multiply(0.24));
+        ui.painter().circle_filled(rect.center(), 3.4, fg);
         ui.label(TextRole::Caption.text(label).color(fg));
     });
 }
@@ -206,7 +240,7 @@ pub fn status_chip(ui: &mut Ui, palette: Palette, text: &str, tone: Tone) {
     let (fg, bg) = tone.colors(palette);
     Frame::NONE
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.4)))
+        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.38)))
         .corner_radius(CornerRadius::same(radius::PILL))
         .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
@@ -214,10 +248,112 @@ pub fn status_chip(ui: &mut Ui, palette: Palette, text: &str, tone: Tone) {
         });
 }
 
-/// Renders a full-width KPI stat tile with an icon badge tile and crisp stat value.
+/// Renders a subtle keyboard shortcut keycap pill (e.g., `Ctrl K`, `Esc`).
+pub fn kbd_chip(ui: &mut Ui, palette: Palette, keys: &str) {
+    Frame::NONE
+        .fill(palette.surface_sunken)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(radius::SEGMENT))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(TextRole::MonoSmall.text(keys).color(palette.text_faint));
+        });
+}
+
+/// Renders a full-surface clickable Command Palette search pill (`Ctrl K`)
+/// painted directly via [`egui::Painter`] so text never blocks clicks.
+pub fn command_trigger_pill(ui: &mut Ui, palette: Palette, width: f32) -> Response {
+    let desired = vec2(width.max(150.0), 32.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    let bg = if resp.hovered() {
+        palette.surface_raised
+    } else {
+        palette.surface_sunken
+    };
+    let border = if resp.hovered() {
+        palette.border_strong
+    } else {
+        palette.border
+    };
+    let text_color = if resp.hovered() {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(radius::CONTROL),
+        bg,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    Icon::Search.paint(
+        painter,
+        pos2(rect.left() + 16.0, rect.center().y),
+        13.0,
+        text_color,
+    );
+
+    let prompt = if width >= 220.0 {
+        "Search or jump…"
+    } else {
+        "Commands…"
+    };
+    painter.text(
+        pos2(rect.left() + 30.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        prompt,
+        TextRole::BodySmall.font(),
+        text_color,
+    );
+
+    let hint = if cfg!(target_os = "macos") {
+        "Cmd K"
+    } else {
+        "Ctrl K"
+    };
+    let galley = painter.layout_no_wrap(
+        hint.to_owned(),
+        TextRole::MonoSmall.font(),
+        palette.text_faint,
+    );
+    let chip_w = galley.size().x + 12.0;
+    let chip_h = 20.0_f32;
+    let chip_rect = Rect::from_min_size(
+        pos2(
+            rect.right() - chip_w - 6.0,
+            chip_h.mul_add(-0.5, rect.center().y),
+        ),
+        vec2(chip_w, chip_h),
+    );
+    painter.rect(
+        chip_rect,
+        CornerRadius::same(5),
+        palette.surface,
+        Stroke::new(1.0_f32, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            galley.size().x.mul_add(-0.5, chip_rect.center().x),
+            galley.size().y.mul_add(-0.5, chip_rect.center().y),
+        ),
+        galley,
+        palette.text_faint,
+    );
+
+    resp
+}
+
+/// Renders a full-width Bento KPI stat tile with concentric icon badge and specular rim.
 pub fn stat_tile(ui: &mut Ui, palette: Palette, label: &str, value: &str, icon: Icon, tone: Tone) {
     let (fg, soft) = tone.colors(palette);
-    Frame::NONE
+    let prepared = Frame::NONE
         .fill(palette.surface)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(radius::CARD))
@@ -232,17 +368,25 @@ pub fn stat_tile(ui: &mut Ui, palette: Palette, label: &str, value: &str, icon: 
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(10), soft);
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(radius::WELL), soft);
                     icon.paint(ui.painter(), rect.center(), 17.0, fg);
                 });
             });
         });
+    paint_specular_top_rim(
+        ui.painter(),
+        prepared.response.rect,
+        radius::CARD,
+        palette.specular_top,
+    );
 }
 
 /// Smooth animated macOS/iOS-style pill toggle switch.
 pub fn toggle_switch(ui: &mut Ui, palette: Palette, on: &mut bool) -> Response {
     let desired = vec2(40.0, 22.0);
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    response = response.on_hover_cursor(CursorIcon::PointingHand);
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -256,6 +400,8 @@ pub fn toggle_switch(ui: &mut Ui, palette: Palette, on: &mut bool) -> Response {
     };
     let border = if *on {
         palette.primary
+    } else if response.hovered() {
+        palette.primary.gamma_multiply(0.75)
     } else {
         palette.border_strong
     };
@@ -281,7 +427,7 @@ pub fn toggle_switch(ui: &mut Ui, palette: Palette, on: &mut bool) -> Response {
     response
 }
 
-/// Inline segmented control allowing 1-click switching between mutually exclusive options.
+/// Inline segmented control allowing 1-click switching between `2–4` mutually exclusive options.
 ///
 /// Always lays out options left-to-right even when placed inside a right-to-left container.
 pub fn segmented_control<T: Copy + PartialEq>(
@@ -319,9 +465,14 @@ pub fn segmented_control<T: Copy + PartialEq>(
                     let btn = Button::new(TextRole::Caption.text(label).color(fg))
                         .fill(fill)
                         .stroke(stroke)
-                        .corner_radius(CornerRadius::same(6))
+                        .corner_radius(CornerRadius::same(radius::SEGMENT))
                         .min_size(vec2(0.0, 26.0));
-                    if ui.add(btn).clicked() && !active {
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                        && !active
+                    {
                         *current = value;
                         changed = true;
                     }
@@ -331,14 +482,14 @@ pub fn segmented_control<T: Copy + PartialEq>(
     changed
 }
 
-/// Primary filled action button.
+/// Primary filled action button (reserved for the single highest-priority CTA per view).
 pub fn primary_button(ui: &mut Ui, palette: Palette, label: &str) -> Response {
     let btn = Button::new(TextRole::LabelStrong.text(label).color(palette.on_primary))
         .fill(palette.primary)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(radius::CONTROL))
         .min_size(vec2(0.0, 34.0));
-    ui.add(btn)
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Secondary outlined button.
@@ -348,32 +499,33 @@ pub fn secondary_button(ui: &mut Ui, palette: Palette, label: &str) -> Response 
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(radius::CONTROL))
         .min_size(vec2(0.0, 34.0));
-    ui.add(btn)
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Destructive / danger button (revoke, remove, deny, stop).
 pub fn danger_button(ui: &mut Ui, palette: Palette, label: &str) -> Response {
     let btn = Button::new(TextRole::LabelStrong.text(label).color(palette.danger))
         .fill(palette.danger_soft)
-        .stroke(Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.45)))
+        .stroke(Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.42)))
         .corner_radius(CornerRadius::same(radius::CONTROL))
         .min_size(vec2(0.0, 34.0));
-    ui.add(btn)
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Architectural sidebar navigation row painted directly so the entire button
-/// surface (including icon, text, and badge) is 100% clickable with zero dead zones.
+/// Architectural sidebar navigation row painted directly so 100% of its hit
+/// surface (icon, text, shortcut hint, and badge) responds with zero dead zones.
 pub fn nav_item(
     ui: &mut Ui,
     palette: Palette,
     icon: Icon,
     label: &str,
     badge: Option<(usize, Tone)>,
+    shortcut: Option<&str>,
     selected: bool,
 ) -> Response {
     let desired = vec2(ui.available_width(), 38.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
 
     let bg = if selected {
         palette.primary_soft
@@ -406,11 +558,9 @@ pub fn nav_item(
         painter.rect_filled(rail, CornerRadius::same(2), palette.primary);
     }
 
-    // Paint vector icon directly (no child widget stealing pointer events).
     let icon_center = pos2(rect.left() + 22.0, rect.center().y);
     icon.paint(painter, icon_center, 16.0, icon_color);
 
-    // Paint label directly.
     let font = if selected {
         TextRole::LabelStrong.font()
     } else {
@@ -424,7 +574,6 @@ pub fn nav_item(
         text_color,
     );
 
-    // Paint compact right-aligned pill badge directly.
     if let Some((count, tone)) = badge
         && count > 0
     {
@@ -455,9 +604,124 @@ pub fn nav_item(
             galley,
             fg,
         );
+    } else if let Some(key) = shortcut
+        && (response.hovered() || selected)
+    {
+        painter.text(
+            pos2(rect.right() - 12.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            key,
+            TextRole::MonoSmall.font(),
+            palette.text_faint,
+        );
     }
 
     response
+}
+
+/// Full-surface clickable list item row for Master-Detail views and Command Palettes
+/// painted directly via [`egui::Painter`] so text never intercepts clicks.
+#[allow(clippy::too_many_arguments)]
+pub fn command_row(
+    ui: &mut Ui,
+    palette: Palette,
+    icon: Icon,
+    title: &str,
+    subtitle: &str,
+    shortcut: Option<&str>,
+    selected: bool,
+) -> Response {
+    let desired = vec2(ui.available_width(), 44.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    let bg = if selected {
+        palette.primary_soft
+    } else if resp.hovered() {
+        palette.surface_raised
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if selected || resp.hovered() {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    let icon_fg = if selected { palette.primary } else { fg };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius::CONTROL), bg);
+    if selected {
+        let rail = Rect::from_min_size(
+            pos2(rect.left() + 2.0, rect.top() + 9.0),
+            vec2(3.0, rect.height() - 18.0),
+        );
+        painter.rect_filled(rail, CornerRadius::same(2), palette.primary);
+    }
+
+    icon.paint(
+        painter,
+        pos2(rect.left() + 22.0, rect.center().y),
+        15.0,
+        icon_fg,
+    );
+
+    let title_y = if subtitle.is_empty() {
+        rect.center().y
+    } else {
+        rect.center().y - 7.5
+    };
+    painter.text(
+        pos2(rect.left() + 42.0, title_y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        TextRole::LabelStrong.font(),
+        fg,
+    );
+
+    if !subtitle.is_empty() {
+        painter.text(
+            pos2(rect.left() + 42.0, rect.center().y + 8.5),
+            egui::Align2::LEFT_CENTER,
+            subtitle,
+            TextRole::BodySmall.font(),
+            palette.text_faint,
+        );
+    }
+
+    if let Some(key) = shortcut {
+        let galley = painter.layout_no_wrap(
+            key.to_owned(),
+            TextRole::MonoSmall.font(),
+            palette.text_faint,
+        );
+        let chip_w = galley.size().x + 12.0;
+        let chip_h = 20.0_f32;
+        let chip_rect = Rect::from_min_size(
+            pos2(
+                rect.right() - chip_w - 10.0,
+                chip_h.mul_add(-0.5, rect.center().y),
+            ),
+            vec2(chip_w, chip_h),
+        );
+        painter.rect(
+            chip_rect,
+            CornerRadius::same(5),
+            palette.surface_sunken,
+            Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(
+                galley.size().x.mul_add(-0.5, chip_rect.center().x),
+                galley.size().y.mul_add(-0.5, chip_rect.center().y),
+            ),
+            galley,
+            palette.text_faint,
+        );
+    }
+
+    resp
 }
 
 /// Grouped setting row that stays two-column on wide windows and stacks cleanly
@@ -485,7 +749,7 @@ pub fn setting_row(
         });
     } else {
         ui.horizontal(|ui| {
-            let max_label_w = (ui.available_width() * 0.56).max(200.0);
+            let max_label_w = (ui.available_width() * 0.54).max(200.0);
             ui.vertical(|ui| {
                 ui.set_max_width(max_label_w);
                 ui.label(TextRole::LabelStrong.text(title).color(palette.text));
@@ -517,12 +781,14 @@ pub fn empty_state(
             ui.add_space(space::MD);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(14), palette.primary_soft);
+                .rect_filled(rect, CornerRadius::same(radius::CARD), palette.primary_soft);
             icon.paint(ui.painter(), rect.center(), 24.0, palette.primary);
             ui.add_space(space::MD);
             ui.label(TextRole::Section.text(title).color(palette.text));
             ui.add_space(4.0);
-            ui.label(TextRole::BodySmall.text(body).color(palette.text_muted));
+            ui.add(
+                egui::Label::new(TextRole::BodySmall.text(body).color(palette.text_muted)).wrap(),
+            );
             ui.add_space(space::MD);
             cta(ui);
             ui.add_space(space::SM);
@@ -559,7 +825,7 @@ pub fn copy_well_with_actions(
     Frame::NONE
         .fill(palette.surface_sunken)
         .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(radius::CONTROL))
+        .corner_radius(CornerRadius::same(radius::WELL))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -629,9 +895,9 @@ pub fn hero_ghost_button(ui: &mut Ui, label: &str) -> Response {
             .font(TextRole::LabelStrong.font())
             .color(ON_GRADIENT),
     )
-    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 56))
-    .stroke(Stroke::new(1.0_f32, ON_GRADIENT.gamma_multiply(0.35)))
-    .corner_radius(CornerRadius::same(10))
+    .fill(Color32::from_rgba_unmultiplied(6, 17, 28, 72))
+    .stroke(Stroke::new(1.0_f32, ON_GRADIENT.gamma_multiply(0.32)))
+    .corner_radius(CornerRadius::same(radius::WELL))
     .min_size(vec2(0.0, 36.0));
-    ui.add(btn)
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }

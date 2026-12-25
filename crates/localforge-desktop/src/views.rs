@@ -1,25 +1,27 @@
-//! Redesigned desktop screens built with progressive disclosure, clear visual
-//! hierarchy, smooth toggles, segmented controls, and centered architectural rhythm.
+//! Playbook-engineered desktop screens implementing chromatic restraint,
+//! exact edge alignment, concentric curvature, progressive disclosure,
+//! responsive multi-breakpoint layouts, and a Master-Detail Activity Inspector.
 
 use std::path::{Path, PathBuf};
 
 use egui::{
-    Align, Color32, ComboBox, CornerRadius, Frame, Layout, Margin, Sense, Stroke, Ui, Vec2, pos2,
-    vec2,
+    Align, Color32, ComboBox, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, Response,
+    Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
-use localforge_core::{ApprovalDecision, AuditOutcome, PermissionTier, TunnelKind};
+use localforge_core::{ApprovalDecision, AuditEvent, AuditOutcome, PermissionTier, TunnelKind};
 use localforge_server::{BridgePhase, BridgeSnapshot};
 use localforge_ui::{
     ACCENT_CTA, Icon, ON_ACCENT_CTA, ON_GRADIENT, Palette, TextRole, Tone, card, copy_well,
     copy_well_with_actions, danger_button, divider, empty_state, hero_card, hero_ghost_button,
-    page_header, primary_button, secondary_button, section_header, segmented_control, setting_row,
-    space, stat_tile, status_chip, status_dot, toggle_switch,
+    page_header, primary_button, radius, secondary_button, section_header, segmented_control,
+    setting_row, space, stat_tile, status_chip, status_dot, toggle_switch,
 };
 
 use crate::app::{AuditFilter, ConnectTab, LocalForgeApp, NavTab};
 
-/// Renders the **Overview** screen: 3-step setup rail, rounded-gradient hero banner,
-/// 4-column equal-width KPI grid, Quick Connect card, and recent activity feed.
+/// Renders the **Overview** screen: adaptive setup rail, true-curved brand-gradient
+/// hero card, responsive 4-column Bento KPI strip, progressive Quick Connect card,
+/// and clickable Recent Activity preview.
 #[allow(clippy::too_many_lines)]
 pub fn overview(
     app: &mut LocalForgeApp,
@@ -28,11 +30,11 @@ pub fn overview(
     palette: Palette,
     snap: &BridgeSnapshot,
 ) {
-    // 1. Guided 3-step onboarding rail (shows live completion at a glance)
+    // 1. Adaptive 3-step setup rail (auto-collapses to a calm emerald summary pill once complete)
     setup_progress_rail(app, ui, palette, snap);
     ui.add_space(space::MD);
 
-    // 2. Brand-gradient hero banner — single unmistakable primary focal point
+    // 2. Single primary focal point: Hero Connection Card
     hero_card(ui, |ui| {
         ui.horizontal(|ui| {
             let (status_text, is_live) = match &snap.phase {
@@ -79,41 +81,50 @@ pub fn overview(
         ui.label(TextRole::Hero.text(headline).color(ON_GRADIENT));
         ui.add_space(space::SM);
 
-        // Frosted URL pill well inside the hero card (wraps cleanly on narrow windows)
+        // Concentric frosted URL well inside the hero card (stacks cleanly below 440pt)
         Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(6, 17, 28, 105))
+            .fill(Color32::from_rgba_unmultiplied(6, 17, 28, 110))
             .stroke(Stroke::new(1.0_f32, ON_GRADIENT.gamma_multiply(0.22)))
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(radius::WELL))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let url_w = (ui.available_width() - 96.0).max(140.0);
+                if ui.available_width() < 440.0 {
                     ui.vertical(|ui| {
-                        ui.set_max_width(url_w);
                         ui.add(
                             egui::Label::new(TextRole::Mono.text(&snap.mcp_url).color(ON_GRADIENT))
                                 .wrap(),
                         );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let copy_inline = egui::Button::new(
-                            TextRole::Caption.text("Copy URL").color(ON_GRADIENT),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28))
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(0.0, 26.0));
-                        if ui.add(copy_inline).clicked() {
+                        ui.add_space(space::SM);
+                        if hero_copy_chip(ui).clicked() {
                             ctx.copy_text(snap.mcp_url.clone());
                             app.show_toast("Copied MCP Endpoint URL", Tone::Success);
                         }
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        let url_w = (ui.available_width() - 96.0).max(160.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(url_w);
+                            ui.add(
+                                egui::Label::new(
+                                    TextRole::Mono.text(&snap.mcp_url).color(ON_GRADIENT),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if hero_copy_chip(ui).clicked() {
+                                ctx.copy_text(snap.mcp_url.clone());
+                                app.show_toast("Copied MCP Endpoint URL", Tone::Success);
+                            }
+                        });
+                    });
+                }
             });
 
         ui.add_space(space::MD);
-        // One clear primary CTA + quiet secondary agent shortcuts
+        // Von Restorff Isolation: ONE solid high-contrast CTA + quiet ghost alternates
         ui.horizontal_wrapped(|ui| {
             let primary_cta = egui::Button::new(
                 TextRole::LabelStrong
@@ -122,11 +133,14 @@ pub fn overview(
             )
             .fill(ACCENT_CTA)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(radius::WELL))
             .min_size(vec2(0.0, 38.0));
-            if ui.add(primary_cta).clicked() {
-                launch_one_click_pair(
-                    app,
+            if ui
+                .add(primary_cta)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                app.launch_one_click_pair(
                     ctx,
                     &snap.mcp_url,
                     "Gemini",
@@ -135,8 +149,7 @@ pub fn overview(
             }
 
             if hero_ghost_button(ui, "Claude").clicked() {
-                launch_one_click_pair(
-                    app,
+                app.launch_one_click_pair(
                     ctx,
                     &snap.mcp_url,
                     "Claude",
@@ -144,8 +157,7 @@ pub fn overview(
                 );
             }
             if hero_ghost_button(ui, "ChatGPT").clicked() {
-                launch_one_click_pair(
-                    app,
+                app.launch_one_click_pair(
                     ctx,
                     &snap.mcp_url,
                     "ChatGPT",
@@ -161,9 +173,10 @@ pub fn overview(
         Frame::NONE
             .fill(palette.success_soft)
             .stroke(Stroke::new(1.0_f32, palette.success))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(radius::CARD - 2))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
@@ -171,10 +184,13 @@ pub fn overview(
                                 .text(format!("Auto-Pairing Active ({secs}s remaining)"))
                                 .color(palette.success),
                         );
-                        ui.label(
-                            TextRole::BodySmall
-                                .text("URL copied! Paste it into your AI app's custom connector dialog — OAuth will approve automatically with no code needed.")
-                                .color(palette.text),
+                        ui.add(
+                            egui::Label::new(
+                                TextRole::BodySmall
+                                    .text("URL copied! Paste it into your AI app's custom connector dialog — OAuth approves automatically.")
+                                    .color(palette.text),
+                            )
+                            .wrap(),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -218,9 +234,10 @@ pub fn overview(
         Frame::NONE
             .fill(palette.warning_soft)
             .stroke(Stroke::new(1.0_f32, palette.warning))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(radius::CARD - 2))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
                         TextRole::LabelStrong
@@ -239,8 +256,8 @@ pub fn overview(
             });
     }
 
-    // 3. Responsive KPI Grid (4 columns wide, 2×2 on compact windows)
-    ui.add_space(space::LG);
+    // 3. Responsive Bento KPI Strip (4 columns wide, 2×2 on compact windows)
+    ui.add_space(space::CARD_GAP);
     let enabled_repos = snap.repos.iter().filter(|r| r.enabled).count();
     let connected = snap.sessions.len() + snap.oauth_clients.len();
     let approvals_tone = if snap.pending_approvals.is_empty() {
@@ -323,16 +340,21 @@ pub fn overview(
         });
     }
 
-    // 4. Progressive-disclosure Quick Connect card
-    ui.add_space(space::LG);
+    // 4. Progressive-disclosure Quick Connect card (exact same width as Hero & KPIs)
+    ui.add_space(space::CARD_GAP);
     quick_connect_card(app, ui, ctx, palette, snap);
 
-    // 5. Recent Activity preview
-    ui.add_space(space::LG);
+    // 5. Recent Activity Pulse (clicking any event jumps straight into the Inspector)
+    ui.add_space(space::CARD_GAP);
     card(ui, palette, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                section_header(ui, palette, "Recent Activity", None);
+                section_header(
+                    ui,
+                    palette,
+                    "Recent Activity",
+                    Some("Click any event to open its structured detail inspector."),
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary_button(ui, palette, "View All").clicked() {
@@ -340,7 +362,7 @@ pub fn overview(
                 }
             });
         });
-        ui.add_space(space::SM);
+        ui.add_space(space::MD);
         if snap.recent_audit.is_empty() {
             ui.label(
                 TextRole::BodySmall
@@ -349,11 +371,23 @@ pub fn overview(
             );
         } else {
             for ev in snap.recent_audit.iter().take(5) {
-                audit_row(ui, palette, ev);
+                if audit_row(ui, palette, ev, false).clicked() {
+                    app.selected_audit_id = Some(ev.id.to_string());
+                    app.tab = NavTab::Activity;
+                }
                 ui.add_space(6.0);
             }
         }
     });
+}
+
+fn hero_copy_chip(ui: &mut Ui) -> Response {
+    let btn = egui::Button::new(TextRole::Caption.text("Copy URL").color(ON_GRADIENT))
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 30))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(radius::SEGMENT))
+        .min_size(vec2(0.0, 26.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn setup_progress_rail(
@@ -366,10 +400,31 @@ fn setup_progress_rail(
     let step2_done = snap.phase == BridgePhase::Running && snap.mcp_url.starts_with("https://");
     let step3_done = !snap.oauth_clients.is_empty() || !snap.sessions.is_empty();
 
+    if step1_done && step2_done && step3_done {
+        Frame::NONE
+            .fill(palette.success_soft)
+            .stroke(Stroke::new(1.0_f32, palette.success.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(radius::CARD - 2))
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    Icon::Check.paint(ui.painter(), r.center(), 13.0, palette.success);
+                    ui.label(
+                        TextRole::BodySmall
+                            .text("All systems connected — repository sandboxed, HTTPS tunnel live, and cloud client paired.")
+                            .color(palette.success),
+                    );
+                });
+            });
+        return;
+    }
+
     Frame::NONE
         .fill(palette.surface)
         .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(radius::CARD - 2))
         .inner_margin(Margin::symmetric(16, 11))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -405,39 +460,49 @@ fn setup_progress_rail(
         });
 }
 
-fn step_pill(ui: &mut Ui, palette: Palette, number: u8, label: &str, done: bool) -> egui::Response {
-    ui.horizontal(|ui| {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-        if done {
-            ui.painter()
-                .circle_filled(rect.center(), 11.0, palette.success_soft);
-            Icon::Check.paint(ui.painter(), rect.center(), 12.0, palette.success);
-        } else {
-            ui.painter().circle(
-                rect.center(),
-                10.5,
-                palette.surface_sunken,
-                Stroke::new(1.0_f32, palette.border_strong),
-            );
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                number.to_string(),
-                TextRole::Caption.font(),
-                palette.text_muted,
-            );
-        }
-        let color = if done {
-            palette.text_muted
-        } else {
-            palette.text
-        };
-        let label_resp = ui.add(
-            egui::Label::new(TextRole::BodySmall.text(label).color(color)).sense(Sense::click()),
+fn step_pill(ui: &mut Ui, palette: Palette, number: u8, label: &str, done: bool) -> Response {
+    let desired = vec2(ui.available_width(), 26.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let resp = if done {
+        resp
+    } else {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    };
+
+    let painter = ui.painter();
+    let circle_center = pos2(rect.left() + 11.0, rect.center().y);
+    if done {
+        painter.circle_filled(circle_center, 10.5, palette.success_soft);
+        Icon::Check.paint(painter, circle_center, 11.5, palette.success);
+    } else {
+        painter.circle(
+            circle_center,
+            10.0,
+            palette.surface_sunken,
+            Stroke::new(1.0_f32, palette.border_strong),
         );
-        resp.union(label_resp)
-    })
-    .inner
+        painter.text(
+            circle_center,
+            egui::Align2::CENTER_CENTER,
+            number.to_string(),
+            TextRole::Caption.font(),
+            palette.text_muted,
+        );
+    }
+
+    let text_color = if done {
+        palette.text_muted
+    } else {
+        palette.text
+    };
+    painter.text(
+        pos2(rect.left() + 29.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        TextRole::BodySmall.font(),
+        text_color,
+    );
+    resp
 }
 
 #[allow(clippy::too_many_lines)]
@@ -643,47 +708,35 @@ fn quick_connect_card(
                 let snippet = format!(
                     "{{\n  \"mcpServers\": {{\n    \"localforge\": {{\n      \"command\": \"{escaped_exe}\",\n      \"args\": [\"stdio\"]\n    }}\n  }}\n}}"
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         TextRole::BodySmall
                             .text("Zero-port local stdio configuration for desktop/IDE agents:")
                             .color(palette.text_muted),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, palette, "Copy stdio JSON").clicked() {
-                            ctx.copy_text(snippet.clone());
-                            app.show_toast("Copied stdio JSON config", Tone::Success);
-                        }
-                    });
+                    if primary_button(ui, palette, "Copy stdio JSON").clicked() {
+                        ctx.copy_text(snippet.clone());
+                        app.show_toast("Copied stdio JSON config", Tone::Success);
+                    }
                 });
                 ui.add_space(space::SM);
                 Frame::NONE
                     .fill(palette.surface_sunken)
                     .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(radius::WELL))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.label(TextRole::MonoSmall.text(&snippet).color(palette.text));
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                TextRole::MonoSmall.text(&snippet).color(palette.text),
+                            )
+                            .wrap(),
+                        );
                     });
             }
         }
     });
-}
-
-fn launch_one_click_pair(
-    app: &mut LocalForgeApp,
-    ctx: &egui::Context,
-    mcp_url: &str,
-    provider_name: &str,
-    provider_url: &str,
-) {
-    ctx.copy_text(mcp_url.to_owned());
-    app.controller.open_pairing_window(90);
-    ctx.open_url(egui::OpenUrl::new_tab(provider_url));
-    app.show_toast(
-        format!("URL copied & 90s Auto-Pairing opened — paste into {provider_name}!"),
-        Tone::Success,
-    );
 }
 
 /// Renders the **Approvals** tab for live human-in-the-loop mutation review.
@@ -714,7 +767,7 @@ pub fn approvals(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &
 
     for item in &snap.pending_approvals {
         card(ui, palette, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 status_chip(ui, palette, &item.tool, Tone::Warning);
                 status_chip(ui, palette, &item.repo, Tone::Primary);
                 ui.label(
@@ -726,46 +779,51 @@ pub fn approvals(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &
                         ))
                         .color(palette.text_muted),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, palette, "Approve").clicked() {
-                        let _ = app
-                            .controller
-                            .resolve_approval(item.id, ApprovalDecision::Approve);
-                        app.show_toast(format!("Approved {}", item.tool), Tone::Success);
-                    }
-                    ui.add_space(space::SM);
-                    if danger_button(ui, palette, "Deny").clicked() {
-                        let _ = app
-                            .controller
-                            .resolve_approval(item.id, ApprovalDecision::Deny);
-                        app.show_toast(format!("Denied {}", item.tool), Tone::Danger);
-                    }
-                });
             });
             ui.add_space(space::SM);
             Frame::NONE
                 .fill(palette.surface_sunken)
                 .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(8))
+                .corner_radius(CornerRadius::same(radius::WELL))
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
-                    ui.label(
-                        TextRole::MonoSmall
-                            .text(if item.summary.is_empty() {
-                                "(no arguments)"
-                            } else {
-                                &item.summary
-                            })
-                            .color(palette.text),
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            TextRole::MonoSmall
+                                .text(if item.summary.is_empty() {
+                                    "(no arguments)"
+                                } else {
+                                    &item.summary
+                                })
+                                .color(palette.text),
+                        )
+                        .wrap(),
                     );
                 });
+            ui.add_space(space::MD);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, palette, "Approve").clicked() {
+                    let _ = app
+                        .controller
+                        .resolve_approval(item.id, ApprovalDecision::Approve);
+                    app.show_toast(format!("Approved {}", item.tool), Tone::Success);
+                }
+                ui.add_space(space::SM);
+                if danger_button(ui, palette, "Deny").clicked() {
+                    let _ = app
+                        .controller
+                        .resolve_approval(item.id, ApprovalDecision::Deny);
+                    app.show_toast(format!("Denied {}", item.tool), Tone::Danger);
+                }
+            });
         });
         ui.add_space(space::SM);
     }
 }
 
 /// Renders the **Repositories** tab with progressive-disclosure Add drawer,
-/// 1-click segmented tier selector, and smooth animated switches.
+/// 1-click segmented tier selector, and smooth animated safety switches.
 #[allow(clippy::too_many_lines)]
 pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &BridgeSnapshot) {
     ui.horizontal(|ui| {
@@ -813,10 +871,11 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                let path_w = (ui.available_width() - 108.0).max(160.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut app.add_repo.path)
                         .hint_text("D:\\projects\\my-app")
-                        .desired_width((ui.available_width() - 108.0).max(200.0)),
+                        .desired_width(path_w),
                 );
                 if secondary_button(ui, palette, "Browse…").clicked()
                     && let Some(folder) = rfd::FileDialog::new().pick_folder()
@@ -829,23 +888,50 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
             });
 
             ui.add_space(space::MD);
-            ui.columns(2, |cols| {
-                cols[0].label(TextRole::Caption.text("ALIAS").color(palette.text_faint));
-                cols[0].add_space(4.0);
-                cols[0].add(
+            if ui.available_width() >= 520.0 {
+                ui.columns(2, |cols| {
+                    cols[0].label(TextRole::Caption.text("ALIAS").color(palette.text_faint));
+                    cols[0].add_space(4.0);
+                    cols[0].add(
+                        egui::TextEdit::singleline(&mut app.add_repo.name)
+                            .hint_text("my-app")
+                            .desired_width((cols[0].available_width() - 8.0).max(120.0)),
+                    );
+
+                    cols[1].label(
+                        TextRole::Caption
+                            .text("PERMISSION TIER")
+                            .color(palette.text_faint),
+                    );
+                    cols[1].add_space(4.0);
+                    let _ = segmented_control(
+                        &mut cols[1],
+                        palette,
+                        &mut app.add_repo.tier,
+                        &[
+                            (PermissionTier::ReadOnly, "Read-Only"),
+                            (PermissionTier::Dev, "Dev"),
+                            (PermissionTier::Full, "Full"),
+                        ],
+                    );
+                });
+            } else {
+                ui.label(TextRole::Caption.text("ALIAS").color(palette.text_faint));
+                ui.add_space(4.0);
+                ui.add(
                     egui::TextEdit::singleline(&mut app.add_repo.name)
                         .hint_text("my-app")
-                        .desired_width(cols[0].available_width() - 8.0),
+                        .desired_width(ui.available_width()),
                 );
-
-                cols[1].label(
+                ui.add_space(space::SM);
+                ui.label(
                     TextRole::Caption
                         .text("PERMISSION TIER")
                         .color(palette.text_faint),
                 );
-                cols[1].add_space(4.0);
+                ui.add_space(4.0);
                 let _ = segmented_control(
-                    &mut cols[1],
+                    ui,
                     palette,
                     &mut app.add_repo.tier,
                     &[
@@ -854,7 +940,7 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
                         (PermissionTier::Full, "Full"),
                     ],
                 );
-            });
+            }
 
             ui.add_space(space::SM);
             let tier_help = match app.add_repo.tier {
@@ -868,18 +954,22 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
                     "Full: complete engineering access including allowlisted commands, git push, and creating GitHub PRs/issues."
                 }
             };
-            ui.label(
-                TextRole::BodySmall
-                    .text(tier_help)
-                    .color(palette.text_muted),
+            ui.add(
+                egui::Label::new(
+                    TextRole::BodySmall
+                        .text(tier_help)
+                        .color(palette.text_muted),
+                )
+                .wrap(),
             );
 
             ui.add_space(space::MD);
             ui.horizontal(|ui| {
+                let desc_w = (ui.available_width() - 144.0).max(160.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut app.add_repo.description)
                         .hint_text("Optional short description shown to agents")
-                        .desired_width((ui.available_width() - 140.0).max(200.0)),
+                        .desired_width(desc_w),
                 );
                 if primary_button(ui, palette, "Add Repository").clicked() {
                     let raw_path = PathBuf::from(app.add_repo.path.trim());
@@ -909,7 +999,7 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
                 }
             });
         });
-        ui.add_space(space::LG);
+        ui.add_space(space::CARD_GAP);
     }
 
     if snap.repos.is_empty() {
@@ -942,12 +1032,11 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
     for repo in &snap.repos {
         card(ui, palette, |ui| {
             let narrow = ui.available_width() < 600.0;
-            // Top row: Icon tile + alias + path; segmented tier right-aligned or stacked when narrow
             ui.horizontal(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                 ui.painter().rect_filled(
                     icon_rect,
-                    CornerRadius::same(10),
+                    CornerRadius::same(radius::WELL),
                     if repo.enabled {
                         palette.primary_soft
                     } else {
@@ -1033,69 +1122,93 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
             divider(ui, palette);
             ui.add_space(space::SM);
 
-            // Bottom row: smooth animated toggle switches + quiet Remove button
-            ui.horizontal(|ui| {
-                let mut enabled = repo.enabled;
-                if toggle_switch(ui, palette, &mut enabled).changed() {
-                    let _ = app
-                        .controller
-                        .update_repo(&repo.name, Some(enabled), None, None, None);
-                }
-                ui.label(TextRole::BodySmall.text("Enabled").color(palette.text));
-                ui.add_space(space::LG);
-
-                let mut protect_env = repo.protect_env_files;
-                if toggle_switch(ui, palette, &mut protect_env).changed() {
-                    let _ =
-                        app.controller
-                            .update_repo(&repo.name, None, None, Some(protect_env), None);
-                }
-                ui.label(TextRole::BodySmall.text("Protect .env").color(palette.text));
-                ui.add_space(space::LG);
-
-                let mut require_approval = repo.require_approval;
-                if toggle_switch(ui, palette, &mut require_approval).changed() {
-                    let _ = app.controller.update_repo(
-                        &repo.name,
-                        None,
-                        None,
-                        None,
-                        Some(require_approval),
-                    );
-                }
-                ui.label(
-                    TextRole::BodySmall
-                        .text("Approve Writes")
-                        .color(palette.text),
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if danger_button(ui, palette, "Remove").clicked() {
-                        match app.controller.remove_repo(&repo.name) {
-                            Ok(()) => {
-                                app.show_toast(format!("Removed '{}'", repo.name), Tone::Warning);
-                            }
-                            Err(e) => app.show_toast(e.to_string(), Tone::Danger),
-                        }
-                    }
+            let switches_narrow = ui.available_width() < 560.0;
+            if switches_narrow {
+                ui.horizontal_wrapped(|ui| {
+                    repo_safety_switches(app, ui, palette, repo);
                 });
-            });
+                ui.add_space(space::SM);
+                if danger_button(ui, palette, "Remove").clicked() {
+                    remove_repo_with_toast(app, &repo.name);
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    repo_safety_switches(app, ui, palette, repo);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if danger_button(ui, palette, "Remove").clicked() {
+                            remove_repo_with_toast(app, &repo.name);
+                        }
+                    });
+                });
+            }
         });
         ui.add_space(space::MD);
     }
 }
 
-/// Renders the **Activity** tab with segmented outcome filters and live search.
-pub fn activity(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &BridgeSnapshot) {
+fn repo_safety_switches(
+    app: &LocalForgeApp,
+    ui: &mut Ui,
+    palette: Palette,
+    repo: &localforge_core::RepositoryConfig,
+) {
+    let mut enabled = repo.enabled;
+    if toggle_switch(ui, palette, &mut enabled).changed() {
+        let _ = app
+            .controller
+            .update_repo(&repo.name, Some(enabled), None, None, None);
+    }
+    ui.label(TextRole::BodySmall.text("Enabled").color(palette.text));
+    ui.add_space(space::MD);
+
+    let mut protect_env = repo.protect_env_files;
+    if toggle_switch(ui, palette, &mut protect_env).changed() {
+        let _ = app
+            .controller
+            .update_repo(&repo.name, None, None, Some(protect_env), None);
+    }
+    ui.label(TextRole::BodySmall.text("Protect .env").color(palette.text));
+    ui.add_space(space::MD);
+
+    let mut require_approval = repo.require_approval;
+    if toggle_switch(ui, palette, &mut require_approval).changed() {
+        let _ = app
+            .controller
+            .update_repo(&repo.name, None, None, None, Some(require_approval));
+    }
+    ui.label(
+        TextRole::BodySmall
+            .text("Approve Writes")
+            .color(palette.text),
+    );
+}
+
+fn remove_repo_with_toast(app: &mut LocalForgeApp, name: &str) {
+    match app.controller.remove_repo(name) {
+        Ok(()) => app.show_toast(format!("Removed '{name}'"), Tone::Warning),
+        Err(e) => app.show_toast(e.to_string(), Tone::Danger),
+    }
+}
+
+/// Renders the **Activity** tab with segmented outcome filters, live search,
+/// and a responsive **Master-Detail Event Inspector**.
+#[allow(clippy::too_many_lines)]
+pub fn activity(
+    app: &mut LocalForgeApp,
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    palette: Palette,
+    snap: &BridgeSnapshot,
+) {
     page_header(
         ui,
         palette,
         "Agent Activity",
-        "Real-time audit log of every tool call, resource read, and OAuth event.",
+        "Real-time audit log of every tool call, resource read, and OAuth event. Select any row to inspect details.",
     );
     ui.add_space(space::LG);
 
-    ui.horizontal(|ui| {
+    if ui.available_width() < 560.0 {
         let _ = segmented_control(
             ui,
             palette,
@@ -1107,18 +1220,38 @@ pub fn activity(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &B
                 (AuditFilter::Error, "Errors"),
             ],
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut app.audit_search)
-                    .hint_text("Search tool, repo, or actor…")
-                    .desired_width(250.0),
+        ui.add_space(space::SM);
+        ui.add(
+            egui::TextEdit::singleline(&mut app.audit_search)
+                .hint_text("Search tool, repo, or actor…")
+                .desired_width(ui.available_width()),
+        );
+    } else {
+        ui.horizontal(|ui| {
+            let _ = segmented_control(
+                ui,
+                palette,
+                &mut app.audit_filter,
+                &[
+                    (AuditFilter::All, "All"),
+                    (AuditFilter::Success, "Success"),
+                    (AuditFilter::Denied, "Denied"),
+                    (AuditFilter::Error, "Errors"),
+                ],
             );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.audit_search)
+                        .hint_text("Search tool, repo, or actor…")
+                        .desired_width(240.0),
+                );
+            });
         });
-    });
+    }
 
     ui.add_space(space::MD);
     let needle = app.audit_search.trim().to_ascii_lowercase();
-    let filtered: Vec<_> = snap
+    let filtered: Vec<&AuditEvent> = snap
         .recent_audit
         .iter()
         .filter(|ev| app.audit_filter.matches(ev.outcome))
@@ -1146,10 +1279,153 @@ pub fn activity(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &B
         return;
     }
 
-    for ev in filtered {
-        audit_row(ui, palette, ev);
-        ui.add_space(6.0);
+    let selected_event = app
+        .selected_audit_id
+        .as_deref()
+        .and_then(|id| filtered.iter().find(|ev| ev.id.to_string() == id).copied())
+        .or_else(|| filtered.first().copied());
+
+    let selected_id_str = selected_event.map(|e| e.id.to_string());
+
+    if ui.available_width() >= 740.0 {
+        let total_w = ui.available_width();
+        let gap = space::LG;
+        let master_w = ((total_w - gap) * 0.57).floor();
+        let detail_w = (total_w - gap - master_w).max(240.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(master_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_min_width(master_w);
+                ui.set_max_width(master_w);
+                for ev in &filtered {
+                    let is_sel = selected_id_str.as_deref() == Some(ev.id.to_string().as_str());
+                    if audit_row(ui, palette, ev, is_sel).clicked() {
+                        app.selected_audit_id = Some(ev.id.to_string());
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+
+            ui.allocate_ui_with_layout(vec2(detail_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                ui.set_min_width(detail_w);
+                ui.set_max_width(detail_w);
+                if let Some(ev) = selected_event {
+                    event_inspector_card(app, ui, ctx, palette, ev);
+                }
+            });
+        });
+    } else {
+        if let Some(ev) = selected_event {
+            event_inspector_card(app, ui, ctx, palette, ev);
+            ui.add_space(space::MD);
+        }
+        for ev in &filtered {
+            let is_sel = selected_id_str.as_deref() == Some(ev.id.to_string().as_str());
+            if audit_row(ui, palette, ev, is_sel).clicked() {
+                app.selected_audit_id = Some(ev.id.to_string());
+            }
+            ui.add_space(6.0);
+        }
     }
+}
+
+fn event_inspector_card(
+    app: &mut LocalForgeApp,
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    palette: Palette,
+    ev: &AuditEvent,
+) {
+    let (tone, outcome_label) = match ev.outcome {
+        AuditOutcome::Success => (Tone::Success, "SUCCESS"),
+        AuditOutcome::Denied => (Tone::Warning, "DENIED"),
+        AuditOutcome::Error => (Tone::Danger, "ERROR"),
+    };
+
+    card(ui, palette, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                TextRole::Caption
+                    .text("EVENT INSPECTOR")
+                    .color(palette.text_faint),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                status_chip(ui, palette, outcome_label, tone);
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(TextRole::Section.text(&ev.action).color(palette.text));
+        ui.add_space(space::SM);
+        divider(ui, palette);
+        ui.add_space(space::SM);
+
+        inspector_kv(ui, palette, "ACTOR", &ev.actor);
+        inspector_kv(
+            ui,
+            palette,
+            "REPOSITORY",
+            ev.repo.as_deref().unwrap_or("— (global)"),
+        );
+        inspector_kv(
+            ui,
+            palette,
+            "TIMESTAMP",
+            &ev.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        );
+        inspector_kv(ui, palette, "LATENCY", &format!("{} ms", ev.duration_ms));
+        inspector_kv(ui, palette, "EVENT ID", &ev.id.to_string());
+
+        ui.add_space(space::SM);
+        ui.label(
+            TextRole::Caption
+                .text("SUMMARY / PAYLOAD")
+                .color(palette.text_faint),
+        );
+        ui.add_space(4.0);
+        Frame::NONE
+            .fill(palette.surface_sunken)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(radius::WELL))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        TextRole::MonoSmall
+                            .text(if ev.summary.is_empty() {
+                                "(no summary payload)"
+                            } else {
+                                &ev.summary
+                            })
+                            .color(palette.text),
+                    )
+                    .wrap(),
+                );
+            });
+
+        ui.add_space(space::MD);
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button(ui, palette, "Copy Summary").clicked() {
+                ctx.copy_text(ev.summary.clone());
+                app.show_toast("Copied event summary", Tone::Success);
+            }
+            if secondary_button(ui, palette, "Copy Event ID").clicked() {
+                ctx.copy_text(ev.id.to_string());
+                app.show_toast("Copied event ID", Tone::Success);
+            }
+        });
+    });
+}
+
+fn inspector_kv(ui: &mut Ui, palette: Palette, key: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(TextRole::Caption.text(key).color(palette.text_faint));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(TextRole::MonoSmall.text(value).color(palette.text_muted));
+        });
+    });
+    ui.add_space(4.0);
 }
 
 /// Renders the **Clients & Auth** tab for active MCP sessions and OAuth 2.1 clients.
@@ -1182,9 +1458,10 @@ pub fn clients(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &Br
                 Frame::NONE
                     .fill(palette.surface_sunken)
                     .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(10))
+                    .corner_radius(CornerRadius::same(radius::WELL))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
@@ -1217,7 +1494,7 @@ pub fn clients(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &Br
         }
     });
 
-    ui.add_space(space::LG);
+    ui.add_space(space::CARD_GAP);
 
     card(ui, palette, |ui| {
         section_header(
@@ -1238,9 +1515,10 @@ pub fn clients(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &Br
                 Frame::NONE
                     .fill(palette.surface_sunken)
                     .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(10))
+                    .corner_radius(CornerRadius::same(radius::WELL))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
@@ -1276,7 +1554,7 @@ pub fn clients(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &Br
     });
 }
 
-/// Renders the **Settings & Doctor** tab with Apple/Linear-style grouped setting rows.
+/// Renders the **Settings & Doctor** tab with Linear/Apple-style grouped setting rows.
 #[allow(clippy::too_many_lines)]
 pub fn settings(
     app: &mut LocalForgeApp,
@@ -1349,7 +1627,7 @@ pub fn settings(
                 ui.add(
                     egui::TextEdit::singleline(&mut app.settings.public_url)
                         .hint_text("https://mcp.yourdomain.com")
-                        .desired_width(260.0),
+                        .desired_width(240.0),
                 );
             },
         );
@@ -1368,7 +1646,7 @@ pub fn settings(
                         egui::TextEdit::singleline(&mut app.settings.cloudflare_token)
                             .password(true)
                             .hint_text("eyJ...")
-                            .desired_width(260.0),
+                            .desired_width(240.0),
                     );
                 },
             );
@@ -1398,23 +1676,23 @@ pub fn settings(
             "Ports & Command Timeout",
             "MCP listener port, Dashboard port, and max test/command timeout (seconds).",
             |ui| {
-                ui.horizontal(|ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(TextRole::Caption.text("MCP").color(palette.text_faint));
                     ui.add(
-                        egui::TextEdit::singleline(&mut app.settings.timeout_secs)
-                            .desired_width(56.0),
+                        egui::TextEdit::singleline(&mut app.settings.mcp_port).desired_width(54.0),
                     );
-                    ui.label(TextRole::Caption.text("SEC").color(palette.text_faint));
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    ui.label(TextRole::Caption.text("DASH").color(palette.text_faint));
                     ui.add(
                         egui::TextEdit::singleline(&mut app.settings.dashboard_port)
-                            .desired_width(58.0),
+                            .desired_width(54.0),
                     );
-                    ui.label(TextRole::Caption.text("DASH").color(palette.text_faint));
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    ui.label(TextRole::Caption.text("SEC").color(palette.text_faint));
                     ui.add(
-                        egui::TextEdit::singleline(&mut app.settings.mcp_port).desired_width(58.0),
+                        egui::TextEdit::singleline(&mut app.settings.timeout_secs)
+                            .desired_width(50.0),
                     );
-                    ui.label(TextRole::Caption.text("MCP").color(palette.text_faint));
                 });
             },
         );
@@ -1430,7 +1708,7 @@ pub fn settings(
         });
     });
 
-    ui.add_space(space::LG);
+    ui.add_space(space::CARD_GAP);
 
     card(ui, palette, |ui| {
         ui.horizontal(|ui| {
@@ -1464,38 +1742,63 @@ pub fn settings(
                     .color(palette.text_muted),
             );
         } else {
+            let compact = ui.available_width() < 560.0;
             for (idx, check) in checks.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(6.0);
                     divider(ui, palette);
                     ui.add_space(6.0);
                 }
-                ui.horizontal(|ui| {
-                    status_dot(
-                        ui,
-                        palette,
-                        if check.installed {
-                            Tone::Success
-                        } else {
-                            Tone::Warning
-                        },
-                        if check.installed { "OK" } else { "MISSING" },
-                    );
-                    ui.add_space(8.0);
-                    ui.label(TextRole::Mono.text(&check.name).color(palette.text));
-                    ui.label(
-                        TextRole::BodySmall
-                            .text(&check.detail)
-                            .color(palette.text_muted),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if compact {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            status_dot(
+                                ui,
+                                palette,
+                                if check.installed {
+                                    Tone::Success
+                                } else {
+                                    Tone::Warning
+                                },
+                                if check.installed { "OK" } else { "MISSING" },
+                            );
+                            ui.add_space(6.0);
+                            ui.label(TextRole::Mono.text(&check.name).color(palette.text));
+                        });
                         ui.label(
-                            TextRole::Caption
-                                .text(&check.purpose)
-                                .color(palette.text_faint),
+                            TextRole::BodySmall
+                                .text(format!("{} — {}", check.detail, check.purpose))
+                                .color(palette.text_muted),
                         );
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        status_dot(
+                            ui,
+                            palette,
+                            if check.installed {
+                                Tone::Success
+                            } else {
+                                Tone::Warning
+                            },
+                            if check.installed { "OK" } else { "MISSING" },
+                        );
+                        ui.add_space(8.0);
+                        ui.label(TextRole::Mono.text(&check.name).color(palette.text));
+                        ui.label(
+                            TextRole::BodySmall
+                                .text(&check.detail)
+                                .color(palette.text_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                TextRole::Caption
+                                    .text(&check.purpose)
+                                    .color(palette.text_faint),
+                            );
+                        });
+                    });
+                }
             }
         }
     });
@@ -1506,74 +1809,144 @@ fn alert_banner(ui: &mut Ui, palette: Palette, message: &str, tone: Tone) {
     Frame::NONE
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.5)))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(radius::WELL))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.label(TextRole::BodySmall.text(message).color(fg));
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(TextRole::BodySmall.text(message).color(fg)).wrap());
         });
 }
 
-fn audit_row(ui: &mut Ui, palette: Palette, ev: &localforge_core::AuditEvent) {
+/// Full-surface painter-rendered audit row so hovering text never blocks selection clicks.
+#[allow(clippy::too_many_lines)]
+fn audit_row(ui: &mut Ui, palette: Palette, ev: &AuditEvent, selected: bool) -> Response {
     let (tone, label) = match ev.outcome {
         AuditOutcome::Success => (Tone::Success, "OK"),
         AuditOutcome::Denied => (Tone::Warning, "DENIED"),
         AuditOutcome::Error => (Tone::Danger, "ERROR"),
     };
-    let (accent, _) = tone.colors(palette);
+    let (accent, soft) = tone.colors(palette);
 
-    let resp = Frame::NONE
-        .fill(palette.surface)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin {
-            left: 16,
-            right: 14,
-            top: 10,
-            bottom: 10,
-        })
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let heading = ev
-                    .repo
-                    .as_deref()
-                    .map_or_else(|| ev.action.clone(), |r| format!("{}  [{}]", ev.action, r));
-                ui.label(TextRole::Mono.text(heading).color(palette.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_chip(
-                        ui,
-                        palette,
-                        &format!("{label} · {}ms", ev.duration_ms),
-                        tone,
-                    );
-                    ui.label(
-                        TextRole::Caption
-                            .text(format!(
-                                "{} · {}",
-                                ev.actor,
-                                ev.timestamp.format("%H:%M:%S")
-                            ))
-                            .color(palette.text_faint),
-                    );
-                });
-            });
-            if !ev.summary.is_empty() {
-                ui.add_space(3.0);
-                ui.label(
-                    TextRole::MonoSmall
-                        .text(&ev.summary)
-                        .color(palette.text_muted),
-                );
-            }
-        });
+    let has_summary = !ev.summary.is_empty();
+    let row_h = if has_summary { 56.0 } else { 38.0 };
+    let desired = vec2(ui.available_width(), row_h);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
-    // Crisp 3px left semantic accent rail
-    let r = resp.response.rect;
-    let rail = egui::Rect::from_min_size(
-        pos2(r.left() + 1.0, r.top() + 7.0),
-        vec2(3.0, (r.height() - 14.0).max(4.0)),
+    let fill = if selected {
+        palette.primary_soft
+    } else if resp.hovered() {
+        palette.surface_raised
+    } else {
+        palette.surface
+    };
+    let border = if selected {
+        palette.primary.gamma_multiply(0.65)
+    } else {
+        palette.border
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(radius::WELL),
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
     );
-    ui.painter()
-        .rect_filled(rail, CornerRadius::same(2), accent);
+
+    // 3px semantic left rail
+    let rail = Rect::from_min_size(
+        pos2(rect.left() + 1.0, rect.top() + 7.0),
+        vec2(3.0, (rect.height() - 14.0).max(4.0)),
+    );
+    painter.rect_filled(rail, CornerRadius::same(2), accent);
+
+    // Right-aligned outcome + latency pill
+    let chip_text = format!("{label} · {}ms", ev.duration_ms);
+    let chip_galley = painter.layout_no_wrap(chip_text, TextRole::Caption.font(), accent);
+    let chip_w = chip_galley.size().x + 16.0;
+    let chip_h = 20.0_f32;
+    let top_y = if has_summary {
+        rect.top() + 18.0
+    } else {
+        rect.center().y
+    };
+    let chip_rect = Rect::from_min_size(
+        pos2(rect.right() - chip_w - 12.0, chip_h.mul_add(-0.5, top_y)),
+        vec2(chip_w, chip_h),
+    );
+    painter.rect(
+        chip_rect,
+        CornerRadius::same(radius::PILL),
+        soft,
+        Stroke::new(1.0_f32, accent.gamma_multiply(0.4)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            chip_galley.size().x.mul_add(-0.5, chip_rect.center().x),
+            chip_galley.size().y.mul_add(-0.5, chip_rect.center().y),
+        ),
+        chip_galley,
+        accent,
+    );
+
+    // Timestamp + actor caption to the left of the pill
+    let meta = format!("{} · {}", ev.actor, ev.timestamp.format("%H:%M:%S"));
+    let meta_galley = painter.layout_no_wrap(meta, TextRole::Caption.font(), palette.text_faint);
+    let show_meta = rect.width() > 380.0;
+    if show_meta {
+        painter.galley(
+            pos2(
+                chip_rect.left() - meta_galley.size().x - 10.0,
+                meta_galley.size().y.mul_add(-0.5, top_y),
+            ),
+            meta_galley,
+            palette.text_faint,
+        );
+    }
+
+    // Left action + repo title
+    let heading = ev
+        .repo
+        .as_deref()
+        .map_or_else(|| ev.action.clone(), |r| format!("{}  [{}]", ev.action, r));
+    painter.text(
+        pos2(rect.left() + 16.0, top_y),
+        egui::Align2::LEFT_CENTER,
+        heading,
+        TextRole::Mono.font(),
+        palette.text,
+    );
+
+    // Single-line clipped summary preview on second line
+    if has_summary {
+        let max_chars = ((rect.width() - 32.0) / 7.2).max(20.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let limit = max_chars as usize;
+        let preview = truncate_chars(&ev.summary, limit);
+        painter.text(
+            pos2(rect.left() + 16.0, rect.top() + 38.0),
+            egui::Align2::LEFT_CENTER,
+            preview,
+            TextRole::MonoSmall.font(),
+            palette.text_muted,
+        );
+    }
+
+    resp
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let single_line = text.replace(['\r', '\n'], " ");
+    let mut chars = single_line.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
 }
 
 fn clean_display_path(path: &Path) -> String {
@@ -1597,7 +1970,7 @@ fn derive_alias(path: &Path) -> String {
             }
         })
         .collect();
-    let trimmed = cleaned.trim_start_matches(['.', '-']);
+    let trimmed = cleaned.trim_matches('-');
     if trimmed.is_empty() {
         "repo".to_owned()
     } else {

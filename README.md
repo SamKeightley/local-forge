@@ -19,7 +19,7 @@
 ```bash
 cargo run -p localforge-desktop
 ```
-Launches the native desktop window (Smoked Gunmetal dark & Mist Pewter light themes) with an automatic background MCP bridge, native OS folder picker for repositories, live human-in-the-loop approval queue, activity filter, OAuth revocation, and toolchain doctor.
+Launches the native desktop window (**Obsidian Slate** dark & **Alabaster Mist** light themes) engineered from our [UI/UX & HCI Design Playbook](docs/UI_UX_HCI_AGENT_GUIDE.md), featuring an automatic background MCP bridge, persistent top command bar, global **`Ctrl+K` Command Palette** (`1`–`6` tab shortcuts), 1-click Auto-Pairing for Gemini/Claude/ChatGPT, native OS folder picker, Master-Detail Activity Inspector, live human-in-the-loop approval queue, OAuth revocation, and toolchain doctor.
 
 ### 60-FPS Rust TUI (`ratatui`)
 ```bash
