@@ -1,0 +1,16 @@
+[package]
+name = "localforge-ui"
+description = "Shared egui design system (Smoked Gunmetal dark & Mist Pewter light palettes, tokens, cards, chips, and controls) for LocalForge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+egui.workspace = true

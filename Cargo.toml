@@ -7,6 +7,9 @@ members = [
     "crates/localforge-tools",
     "crates/localforge-tunnel",
     "crates/localforge-server",
+    "crates/localforge-ui",
+    "crates/localforge-desktop",
+    "crates/localforge-tui",
     "crates/localforge-cli",
 ]
 
@@ -46,17 +49,24 @@ localforge-auth = { path = "crates/localforge-auth" }
 localforge-tools = { path = "crates/localforge-tools" }
 localforge-tunnel = { path = "crates/localforge-tunnel" }
 localforge-server = { path = "crates/localforge-server" }
+localforge-ui = { path = "crates/localforge-ui" }
+localforge-tui = { path = "crates/localforge-tui" }
 
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.28"
 dirs = "6"
+eframe = "0.31"
+egui = "0.31"
 futures-core = "0.3"
 hex = "0.4"
 ignore = "0.4"
 rand = "0.8"
+ratatui = "0.29"
 regex = "1.11"
+rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

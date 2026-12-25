@@ -12,10 +12,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod controller;
 pub mod dashboard;
 pub mod mcp_http;
 pub mod state;
 
+pub use controller::{
+    BridgeController, BridgePhase, BridgeSnapshot, ToolCheck, run_toolchain_doctor,
+};
 pub use dashboard::build_dashboard_router;
 pub use mcp_http::build_mcp_router;
 pub use state::AppState;

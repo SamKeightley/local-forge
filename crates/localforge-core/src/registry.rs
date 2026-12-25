@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use crate::config::{Capability, CommandPolicy, Config, PermissionTier, RepositoryConfig};
+use crate::config::{
+    Capability, CommandPolicy, Config, PermissionTier, RepositoryConfig, ServerConfig, TunnelConfig,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::sandbox::WorkspaceSandbox;
 
@@ -219,6 +221,30 @@ impl WorkspaceRegistry {
                 .write()
                 .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
             guard.bearer_token = Some(token);
+            guard.clone()
+        };
+        self.persist(&snapshot)
+    }
+
+    /// Replaces the in-memory server, tunnel, and command policy settings and persists them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if saving to disk fails.
+    pub fn replace_settings(
+        &self,
+        server: ServerConfig,
+        tunnel: TunnelConfig,
+        commands: CommandPolicy,
+    ) -> CoreResult<()> {
+        let snapshot = {
+            let mut guard = self
+                .config
+                .write()
+                .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
+            guard.server = server;
+            guard.tunnel = tunnel;
+            guard.commands = commands;
             guard.clone()
         };
         self.persist(&snapshot)

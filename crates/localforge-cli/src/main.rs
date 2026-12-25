@@ -101,6 +101,9 @@ enum Commands {
         show_token: bool,
     },
 
+    /// Launch the interactive 60-FPS Rust TUI with an embedded background bridge.
+    Tui,
+
     /// Run `LocalForge` as a local stdio MCP server (for desktop/IDE agents).
     Stdio,
 
@@ -155,8 +158,8 @@ impl From<TunnelArg> for TunnelKind {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let is_stdio = matches!(cli.command, Commands::Stdio);
-    init_tracing(is_stdio);
+    let is_quiet_stdout = matches!(cli.command, Commands::Stdio | Commands::Tui);
+    init_tracing(is_quiet_stdout);
 
     let config_path = cli.config.unwrap_or_else(Config::default_path);
 
@@ -189,6 +192,7 @@ async fn main() -> ExitCode {
             )
             .await
         }
+        Commands::Tui => localforge_tui::run_tui(config_path).await,
         Commands::Stdio => cmd_stdio(&config_path).await,
         Commands::Token { rotate } => cmd_token(&config_path, rotate),
         Commands::Doctor => cmd_doctor(&config_path).await,

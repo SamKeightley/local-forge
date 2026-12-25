@@ -19,6 +19,8 @@ futures-core.workspace = true
 localforge-auth.workspace = true
 localforge-core.workspace = true
 localforge-mcp.workspace = true
+localforge-tools.workspace = true
+localforge-tunnel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -28,6 +30,5 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-localforge-tools.workspace = true
 tempfile.workspace = true
 tower.workspace = true
