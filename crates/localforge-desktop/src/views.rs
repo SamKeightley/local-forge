@@ -272,6 +272,71 @@ pub fn overview(
 
         match app.connect_tab {
             ConnectTab::WebChat => {
+                // 1-Click Connect buttons that copy the URL, open a 90s zero-typing
+                // OAuth auto-pairing window, and launch the target AI connector page.
+                ui.horizontal_wrapped(|ui| {
+                    if primary_button(ui, palette, "1-Click Connect to Gemini").clicked() {
+                        ctx.copy_text(snap.mcp_url.clone());
+                        app.controller.open_pairing_window(90);
+                        ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://gemini.google.com/customize/connectors",
+                        ));
+                        app.show_toast(
+                            "URL copied & 90s Auto-Pairing opened — paste into Gemini!",
+                            Tone::Success,
+                        );
+                    }
+                    if secondary_button(ui, palette, "Connect to Claude").clicked() {
+                        ctx.copy_text(snap.mcp_url.clone());
+                        app.controller.open_pairing_window(90);
+                        ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://claude.ai/settings/connectors",
+                        ));
+                        app.show_toast(
+                            "URL copied & 90s Auto-Pairing opened — paste into Claude!",
+                            Tone::Success,
+                        );
+                    }
+                    if secondary_button(ui, palette, "Connect to ChatGPT").clicked() {
+                        ctx.copy_text(snap.mcp_url.clone());
+                        app.controller.open_pairing_window(90);
+                        ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://chatgpt.com/#settings/Connectors",
+                        ));
+                        app.show_toast(
+                            "URL copied & 90s Auto-Pairing opened — paste into ChatGPT!",
+                            Tone::Success,
+                        );
+                    }
+                });
+
+                if let Some(secs) = snap.pairing_window_secs {
+                    ui.add_space(space::SM);
+                    Frame::NONE
+                        .fill(palette.success_soft)
+                        .stroke(Stroke::new(1.0_f32, palette.success))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Auto-Pairing Active ({secs}s left) — paste URL in your AI app; OAuth will approve automatically with no code needed."
+                                    ))
+                                    .strong()
+                                    .size(12.5)
+                                    .color(palette.success),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if secondary_button(ui, palette, "Cancel").clicked() {
+                                        app.controller.close_pairing_window();
+                                    }
+                                });
+                            });
+                        });
+                }
+
+                ui.add_space(space::SM);
                 if copy_well(
                     ui,
                     palette,

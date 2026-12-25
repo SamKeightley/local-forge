@@ -79,6 +79,8 @@ pub struct BridgeSnapshot {
     pub bearer_token: String,
     /// Current OAuth browser-consent pairing code.
     pub pairing_code: String,
+    /// Remaining seconds in an active one-shot auto-pairing window, if open.
+    pub pairing_window_secs: Option<i64>,
     /// Built-in static OAuth Client ID for connector UIs that do not use DCR.
     pub manual_client_id: String,
     /// Built-in static OAuth Client Secret for connector UIs that do not use DCR.
@@ -331,6 +333,7 @@ impl BridgeController {
             tunnel_kind,
             bearer_token: self.auth.bearer_token(),
             pairing_code: self.auth.pairing_code(),
+            pairing_window_secs: self.auth.pairing_window_remaining_secs(),
             manual_client_id,
             manual_client_secret,
             tool_count: self.mcp.tool_count(),
@@ -430,6 +433,17 @@ impl BridgeController {
     /// Rotates the local OAuth browser-consent pairing code.
     pub fn rotate_pairing_code(&self) -> String {
         self.auth.rotate_pairing_code()
+    }
+
+    /// Opens a one-shot auto-pairing window (in seconds) so the next OAuth consent
+    /// redirects and approves automatically without typing the pairing code.
+    pub fn open_pairing_window(&self, duration_secs: i64) {
+        let _ = self.auth.open_pairing_window(duration_secs);
+    }
+
+    /// Closes any active auto-pairing window immediately.
+    pub fn close_pairing_window(&self) {
+        self.auth.close_pairing_window();
     }
 
     /// Revokes an OAuth 2.1 client and all of its issued tokens.
