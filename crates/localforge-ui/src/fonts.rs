@@ -30,7 +30,7 @@ pub enum TextRole {
     BodySmall,
     /// Uppercase micro-label / footnote (`11 pt` semibold).
     Caption,
-    /// KPI headline figure (`24 pt` semibold).
+    /// KPI headline figure (`26 pt` semibold).
     StatValue,
     /// Monospace URLs, paths, codes, and JSON (`12.5 pt` Monospace).
     Mono,
@@ -42,9 +42,8 @@ impl TextRole {
     /// Returns the concrete [`FontId`] for this role.
     pub fn font(self) -> FontId {
         match self {
-            Self::Hero | Self::StatValue => {
-                FontId::new(24.0, FontFamily::Name(FAMILY_SEMIBOLD.into()))
-            }
+            Self::Hero => FontId::new(24.0, FontFamily::Name(FAMILY_SEMIBOLD.into())),
+            Self::StatValue => FontId::new(26.0, FontFamily::Name(FAMILY_SEMIBOLD.into())),
             Self::Title => FontId::new(20.0, FontFamily::Name(FAMILY_SEMIBOLD.into())),
             Self::Section => FontId::new(15.0, FontFamily::Name(FAMILY_SEMIBOLD.into())),
             Self::LabelStrong => FontId::new(13.5, FontFamily::Name(FAMILY_SEMIBOLD.into())),

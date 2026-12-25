@@ -36,6 +36,20 @@ pub enum Icon {
     Plus,
     /// Refresh / rotate icon.
     Refresh,
+    /// Magnifying glass search icon.
+    Search,
+    /// Command / keyboard action icon.
+    Command,
+    /// Overlapping pages copy icon.
+    Copy,
+    /// External link arrow icon.
+    ExternalLink,
+    /// Right chevron disclosure icon.
+    ChevronRight,
+    /// Close `X` icon.
+    Close,
+    /// Warning triangle icon.
+    AlertTriangle,
 }
 
 impl Icon {
@@ -198,6 +212,113 @@ impl Icon {
                     ));
                 }
                 painter.add(egui::Shape::line(pts, stroke));
+            }
+            Self::Search => {
+                let lens = pos2(center.x - s * 0.14, center.y - s * 0.14);
+                painter.circle_stroke(lens, s * 0.48, stroke);
+                painter.line_segment(
+                    [
+                        pos2(center.x + s * 0.22, center.y + s * 0.22),
+                        pos2(center.x + s * 0.72, center.y + s * 0.72),
+                    ],
+                    stroke,
+                );
+            }
+            Self::Command => {
+                let inner = Rect::from_center_size(center, Vec2::splat(s * 0.68));
+                painter.rect_stroke(inner, CornerRadius::ZERO, stroke, egui::StrokeKind::Inside);
+                for (dx, dy) in [(-0.52, -0.52), (0.52, -0.52), (0.52, 0.52), (-0.52, 0.52)] {
+                    painter.circle_stroke(
+                        pos2(center.x + s * dx, center.y + s * dy),
+                        s * 0.22,
+                        stroke,
+                    );
+                }
+            }
+            Self::Copy => {
+                let front = Rect::from_center_size(
+                    pos2(center.x + s * 0.16, center.y + s * 0.16),
+                    Vec2::new(s * 0.88, s * 1.05),
+                );
+                let back = Rect::from_center_size(
+                    pos2(center.x - s * 0.18, center.y - s * 0.18),
+                    Vec2::new(s * 0.88, s * 1.05),
+                );
+                painter.rect_stroke(
+                    back,
+                    CornerRadius::same(2),
+                    Stroke::new(stroke.width, color.gamma_multiply(0.55)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect_stroke(
+                    front,
+                    CornerRadius::same(2),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            Self::ExternalLink => {
+                let box_pts = vec![
+                    pos2(center.x - s * 0.08, center.y - s * 0.62),
+                    pos2(center.x - s * 0.68, center.y - s * 0.62),
+                    pos2(center.x - s * 0.68, center.y + s * 0.68),
+                    pos2(center.x + s * 0.62, center.y + s * 0.68),
+                    pos2(center.x + s * 0.62, center.y + s * 0.08),
+                ];
+                painter.add(egui::Shape::line(box_pts, stroke));
+                painter.line_segment(
+                    [
+                        pos2(center.x - s * 0.05, center.y + s * 0.05),
+                        pos2(center.x + s * 0.72, center.y - s * 0.72),
+                    ],
+                    stroke,
+                );
+                let head = vec![
+                    pos2(center.x + s * 0.22, center.y - s * 0.72),
+                    pos2(center.x + s * 0.72, center.y - s * 0.72),
+                    pos2(center.x + s * 0.72, center.y - s * 0.22),
+                ];
+                painter.add(egui::Shape::line(head, stroke));
+            }
+            Self::ChevronRight => {
+                let pts = vec![
+                    pos2(center.x - s * 0.28, center.y - s * 0.58),
+                    pos2(center.x + s * 0.34, center.y),
+                    pos2(center.x - s * 0.28, center.y + s * 0.58),
+                ];
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+            Self::Close => {
+                painter.line_segment(
+                    [
+                        pos2(center.x - s * 0.55, center.y - s * 0.55),
+                        pos2(center.x + s * 0.55, center.y + s * 0.55),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        pos2(center.x + s * 0.55, center.y - s * 0.55),
+                        pos2(center.x - s * 0.55, center.y + s * 0.55),
+                    ],
+                    stroke,
+                );
+            }
+            Self::AlertTriangle => {
+                let pts = vec![
+                    pos2(center.x, center.y - s * 0.76),
+                    pos2(center.x + s * 0.80, center.y + s * 0.68),
+                    pos2(center.x - s * 0.80, center.y + s * 0.68),
+                ];
+                painter.add(egui::Shape::closed_line(pts, stroke));
+                painter.line_segment(
+                    [
+                        pos2(center.x, center.y - s * 0.22),
+                        pos2(center.x, center.y + s * 0.18),
+                    ],
+                    stroke,
+                );
+                painter.circle_filled(pos2(center.x, center.y + s * 0.42), s * 0.11, color);
             }
         }
     }

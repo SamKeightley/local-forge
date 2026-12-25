@@ -1,29 +1,30 @@
-//! Color palettes, spacing scale, corner radii, and `egui` theme setup.
+//! OKLCH-calibrated color palettes, spacing scale, concentric corner radii,
+//! and `egui` theme configuration for `LocalForge`.
 
 use egui::epaint::Shadow;
 use egui::{Color32, Context, CornerRadius, Stroke, Visuals};
 
-/// Primary brand gradient start (`#1888b8`).
-pub const BRAND_TEAL: Color32 = Color32::from_rgb(0x18, 0x88, 0xb8);
+/// Primary brand gradient start (`#157aa8`).
+pub const BRAND_TEAL: Color32 = Color32::from_rgb(0x15, 0x7a, 0xa8);
 
-/// Primary brand gradient end (`#094d8e`).
-pub const BRAND_BLUE: Color32 = Color32::from_rgb(0x09, 0x4d, 0x8e);
+/// Primary brand gradient end (`#09417a`).
+pub const BRAND_BLUE: Color32 = Color32::from_rgb(0x09, 0x41, 0x7a);
 
-/// Call-to-action button fill rendered on top of a brand gradient.
-pub const ACCENT_CTA: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+/// High-contrast call-to-action button fill rendered on top of a brand gradient.
+pub const ACCENT_CTA: Color32 = Color32::from_rgb(0xf8, 0xfa, 0xfc);
 
 /// Call-to-action label color rendered on top of [`ACCENT_CTA`].
-pub const ON_ACCENT_CTA: Color32 = Color32::from_rgb(0x0b, 0x5e, 0xaa);
+pub const ON_ACCENT_CTA: Color32 = Color32::from_rgb(0x09, 0x4d, 0x8e);
 
 /// Text and icon color drawn on top of the brand gradient.
-pub const ON_GRADIENT: Color32 = Color32::WHITE;
+pub const ON_GRADIENT: Color32 = Color32::from_rgb(0xf4, 0xf7, 0xfb);
 
 const fn hex(rgb: u32) -> Color32 {
     #[allow(clippy::cast_possible_truncation)]
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-/// Spacing scale in logical points.
+/// Tokenized 4 pt / 8 pt spacing scale in logical points.
 pub mod space {
     /// Extra-small spacing (`4 pt`).
     pub const XS: f32 = 4.0;
@@ -33,31 +34,39 @@ pub mod space {
     pub const MD: f32 = 12.0;
     /// Large spacing (`16 pt`).
     pub const LG: f32 = 16.0;
+    /// Card-to-card vertical rhythm (`20 pt`).
+    pub const CARD_GAP: f32 = 20.0;
     /// Extra-large spacing (`24 pt`).
     pub const XL: f32 = 24.0;
+    /// Major layout separation (`32 pt`).
+    pub const XXL: f32 = 32.0;
 }
 
-/// Corner radii in logical points.
+/// Concentric corner radii in logical points (`R_inner = max(4, R_outer - padding)`).
 pub mod radius {
-    /// Buttons and text inputs.
+    /// Active segment pill inside a segmented track.
+    pub const SEGMENT: u8 = 6;
+    /// Buttons, text inputs, and nav rows.
     pub const CONTROL: u8 = 8;
-    /// Status chips and small tags.
+    /// Status chips, keycaps, and small tags.
     pub const CHIP: u8 = 8;
-    /// Cards and stat tiles.
+    /// Sunken monospace wells nested inside cards or hero banners.
+    pub const WELL: u8 = 10;
+    /// Standard elevated cards and KPI stat tiles.
     pub const CARD: u8 = 14;
-    /// Hero banners and sheets.
-    pub const SHEET: u8 = 20;
-    /// Full pill rounding (clamped by `egui` to half height).
+    /// Hero banners and floating modal/command sheets.
+    pub const SHEET: u8 = 18;
+    /// Full capsule rounding (clamped by `egui` to half height).
     pub const PILL: u8 = u8::MAX;
 }
 
 /// User-selectable color theme.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThemeMode {
-    /// Smoked Gunmetal architectural dark palette.
+    /// **Obsidian Slate** architectural dark palette (halation-safe).
     #[default]
     Dark,
-    /// Mist Pewter low-glare daylight palette.
+    /// **Alabaster Mist** low-glare daylight palette.
     Light,
 }
 
@@ -80,7 +89,7 @@ impl ThemeMode {
     }
 }
 
-/// Complete light/dark design-token palette.
+/// Complete light/dark perceptual design-token palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     /// Whether this is a dark theme.
@@ -93,88 +102,100 @@ pub struct Palette {
     pub primary_soft: Color32,
     /// High-contrast foreground rendered on top of [`Self::primary`].
     pub on_primary: Color32,
-    /// Outer application canvas background.
+    /// Outer application canvas background (`OKLCH L=15%` dark / `94%` light).
     pub bg: Color32,
-    /// Elevated card surface.
+    /// Elevated primary card & sidebar surface (`OKLCH L=18.5%` dark / `98%` light).
     pub surface: Color32,
-    /// Raised interactive surface (popovers, hovered controls).
+    /// Raised interactive surface (hover states, active segments, popovers).
     pub surface_raised: Color32,
-    /// Sunken well surface (text inputs, monospace copy fields).
+    /// Floating modal / command palette surface.
+    pub surface_overlay: Color32,
+    /// Sunken well surface (text inputs, monospace copy fields, segmented tracks).
     pub surface_sunken: Color32,
     /// Subtle structural hairline border.
     pub border: Color32,
-    /// High-contrast control outline.
+    /// High-contrast control outline and focus ring.
     pub border_strong: Color32,
-    /// Primary body text.
+    /// Subtle `1px` top-edge specular rim highlight on elevated surfaces.
+    pub specular_top: Color32,
+    /// Translucent backdrop scrim behind floating modals and command palettes.
+    pub scrim: Color32,
+    /// Primary body text (halation-safe off-white in dark mode).
     pub text: Color32,
     /// Secondary descriptive text.
     pub text_muted: Color32,
-    /// Captions and footnotes.
+    /// Micro-captions, section kickers, and timestamps.
     pub text_faint: Color32,
-    /// Positive / connected / approved semantic color.
+    /// Positive / connected / verified semantic color.
     pub success: Color32,
-    /// Soft background tint for success chips.
+    /// Soft background tint for success chips and banners.
     pub success_soft: Color32,
     /// Warning / pending approval semantic color.
     pub warning: Color32,
-    /// Soft background tint for warning chips.
+    /// Soft background tint for warning chips and banners.
     pub warning_soft: Color32,
     /// Destructive / error / denied semantic color.
     pub danger: Color32,
-    /// Soft background tint for danger chips.
+    /// Soft background tint for danger chips and buttons.
     pub danger_soft: Color32,
 }
 
 impl Palette {
-    /// **Smoked Gunmetal** dark theme: ultra-low-chroma architectural steel-slate.
+    /// **Obsidian Slate** dark theme calibrated to OKLCH elevation steps and APCA contrast.
     pub const fn dark() -> Self {
         Self {
             is_dark: true,
-            primary: hex(0x4a_a8_de),
-            primary_hover: hex(0x73_bc_e6),
-            primary_soft: hex(0x13_27_38),
+            primary: hex(0x4c_ae_e3),
+            primary_hover: hex(0x74_c1_ec),
+            primary_soft: hex(0x13_29_3d),
             on_primary: hex(0x06_11_1c),
-            bg: hex(0x0c_0e_11),
-            surface: hex(0x13_16_1b),
-            surface_raised: hex(0x1b_1f_26),
+            bg: hex(0x0d_10_15),
+            surface: hex(0x14_18_1f),
+            surface_raised: hex(0x1c_22_2c),
+            surface_overlay: hex(0x21_28_34),
             surface_sunken: hex(0x09_0b_0e),
-            border: hex(0x26_2b_33),
-            border_strong: hex(0x67_70_7e),
-            text: hex(0xed_f0_f5),
-            text_muted: hex(0x9d_a5_b4),
-            text_faint: hex(0x84_8d_9d),
+            border: hex(0x24_2a_35),
+            border_strong: hex(0x3d_46_57),
+            specular_top: Color32::from_rgba_premultiplied(16, 16, 16, 16),
+            scrim: Color32::from_rgba_premultiplied(3, 4, 7, 170),
+            text: hex(0xee_f1_f6),
+            text_muted: hex(0x9a_a4_b4),
+            text_faint: hex(0x75_80_94),
             success: hex(0x34_d3_99),
-            success_soft: hex(0x0e_2a_21),
+            success_soft: hex(0x0d_2b_22),
             warning: hex(0xfb_bf_24),
-            warning_soft: hex(0x2e_24_0c),
+            warning_soft: hex(0x2e_23_0b),
             danger: hex(0xf8_71_71),
-            danger_soft: hex(0x36_17_17),
+            danger_soft: hex(0x36_16_18),
         }
     }
 
-    /// **Mist Pewter** light theme: matte low-glare daylight counterpart.
+    /// **Alabaster Mist** light theme: matte low-glare canvas with crisp elevated cards.
     pub const fn light() -> Self {
         Self {
             is_dark: false,
-            primary: hex(0x0b_5e_aa),
+            primary: hex(0x0b_60_ad),
             primary_hover: hex(0x09_4d_8e),
-            primary_soft: hex(0xdc_e8_f5),
+            primary_soft: hex(0xdc_ea_f7),
             on_primary: hex(0xff_ff_ff),
-            bg: hex(0xe6_e9_ef),
-            surface: hex(0xf1_f3_f6),
-            surface_raised: hex(0xf7_f8_fa),
-            surface_sunken: hex(0xdc_e0_e8),
-            border: hex(0xcf_d5_df),
-            border_strong: hex(0x64_6f_80),
-            text: hex(0x18_1d_26),
-            text_muted: hex(0x4a_53_63),
-            text_faint: hex(0x58_62_74),
-            success: hex(0x0c_70_46),
-            success_soft: hex(0xd9_ec_e3),
-            warning: hex(0x99_4c_00),
-            warning_soft: hex(0xf2_e4_d4),
-            danger: hex(0xbd_23_19),
-            danger_soft: hex(0xf3_dc_dc),
+            bg: hex(0xe9_ec_f1),
+            surface: hex(0xf8_f9_fb),
+            surface_raised: hex(0xff_ff_ff),
+            surface_overlay: hex(0xff_ff_ff),
+            surface_sunken: hex(0xdf_e3_ea),
+            border: hex(0xd3_d9_e2),
+            border_strong: hex(0x8d_97_a8),
+            specular_top: Color32::from_rgba_premultiplied(220, 220, 220, 220),
+            scrim: Color32::from_rgba_premultiplied(6, 7, 11, 95),
+            text: hex(0x15_1a_22),
+            text_muted: hex(0x4d_57_68),
+            text_faint: hex(0x68_73_85),
+            success: hex(0x0b_74_49),
+            success_soft: hex(0xd8_ef_e5),
+            warning: hex(0xa1_52_00),
+            warning_soft: hex(0xf6_e6_d0),
+            danger: hex(0xc2_27_1d),
+            danger_soft: hex(0xf6_dd_dd),
         }
     }
 }
