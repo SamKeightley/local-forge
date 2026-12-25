@@ -15,6 +15,22 @@
 
 ## Quickstart
 
+### Native Desktop App (`egui`)
+```bash
+cargo run -p localforge-desktop
+```
+Launches the native desktop window (Smoked Gunmetal dark & Mist Pewter light themes) with an automatic background MCP bridge, native OS folder picker for repositories, live human-in-the-loop approval queue, activity filter, OAuth revocation, and toolchain doctor.
+
+### 60-FPS Rust TUI (`ratatui`)
+```bash
+cargo run -p localforge-tui
+# or via the main CLI:
+cargo run -p localforge-cli -- tui
+```
+Keyboard-driven terminal dashboard (`1`-`5` / `Tab` for tabs, `a`/`d` approve/deny, `Space`/`p`/`g`/`e` repo controls, `s` start/stop, `q` quit).
+
+### Headless CLI + Local Web Dashboard
+
 ```bash
 # 1. Initialize configuration and generate a Bearer access token
 cargo run -p localforge-cli -- init
@@ -75,8 +91,11 @@ localforge stdio
 | `localforge-auth` | OAuth 2.1 (PKCE `S256`, RFC 7591 DCR, RFC 9728/8414 metadata), pairing codes, Bearer tokens |
 | `localforge-tools` | 25 sandboxed MCP tools, resources, prompts, and non-shell subprocess runner |
 | `localforge-tunnel` | Pluggable tunnel backends (Cloudflare Quick, Cloudflare Named, Tailscale Funnel, Direct) |
-| `localforge-server` | Axum Streamable HTTP MCP + OAuth server and localhost-only Web Dashboard SPA |
-| `localforge-cli` | Ergonomic `localforge` CLI binary |
+| `localforge-server` | Axum Streamable HTTP MCP + OAuth server, Web Dashboard SPA, and shared `BridgeController` |
+| `localforge-ui` | Shared `egui` design system (Smoked Gunmetal dark & Mist Pewter light palettes, cards, chips, hero banner) |
+| `localforge-desktop` | Native `egui` desktop application with automatic background MCP bridge and OS folder picker |
+| `localforge-tui` | 60-FPS Rust Terminal UI (`ratatui` + `crossterm`) with embedded bridge and live keyboard controls |
+| `localforge-cli` | Ergonomic `localforge` CLI binary (`init`, `add`, `up`, `tui`, `stdio`, `token`, `doctor`) |
 
 ## Development Quality Checks
 

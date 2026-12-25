@@ -23,6 +23,7 @@ localforge-core.workspace = true
 localforge-mcp.workspace = true
 localforge-server.workspace = true
 localforge-tools.workspace = true
+localforge-tui.workspace = true
 localforge-tunnel.workspace = true
 tokio.workspace = true
 tracing.workspace = true
