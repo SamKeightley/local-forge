@@ -17,6 +17,8 @@ use localforge_core::{AuditEvent, AuditOutcome};
 use localforge_mcp::{JsonRpcRequest, JsonRpcResponse, McpError};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use uuid::Uuid;
@@ -110,6 +112,7 @@ async fn oauth_register(
                 summary: format!("Registered OAuth client {}", registered.client_id),
                 duration_ms: 0,
                 outcome: AuditOutcome::Success,
+                revert_id: None,
             });
             (StatusCode::CREATED, Json(registered)).into_response()
         }
@@ -188,6 +191,7 @@ async fn oauth_authorize_page(
                 ),
                 duration_ms: 0,
                 outcome: AuditOutcome::Success,
+                revert_id: None,
             });
             let redirect = append_query_params(
                 &query.redirect_uri,
@@ -278,6 +282,7 @@ async fn oauth_authorize_submit(
                 summary: "Owner approved OAuth 2.1 connection with pairing code".to_owned(),
                 duration_ms: 0,
                 outcome: AuditOutcome::Success,
+                revert_id: None,
             });
             let redirect = append_query_params(
                 &form.redirect_uri,
@@ -295,6 +300,7 @@ async fn oauth_authorize_submit(
                 summary: format!("Rejected OAuth consent: {err}"),
                 duration_ms: 0,
                 outcome: AuditOutcome::Denied,
+                revert_id: None,
             });
             let query_view = AuthorizeQuery {
                 client_id: form.client_id,
@@ -520,7 +526,7 @@ async fn mcp_sse_stream(State(state): State<AppState>, headers: HeaderMap) -> Re
         return unauthorized_response(&state);
     }
 
-    let stream = keepalive_stream();
+    let stream = notification_sse_stream(state.mcp.subscribe_notifications());
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
@@ -530,8 +536,16 @@ async fn mcp_sse_stream(State(state): State<AppState>, headers: HeaderMap) -> Re
         .into_response()
 }
 
-fn keepalive_stream() -> impl Stream<Item = Result<Event, Infallible>> {
-    tokio_stream::pending()
+fn notification_sse_stream(
+    rx: tokio::sync::broadcast::Receiver<localforge_mcp::JsonRpcNotification>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    BroadcastStream::new(rx).filter_map(|item| {
+        item.ok().and_then(|notif| {
+            serde_json::to_string(&notif)
+                .ok()
+                .map(|payload| Ok(Event::default().event("message").data(payload)))
+        })
+    })
 }
 
 async fn mcp_delete_session(State(state): State<AppState>, headers: HeaderMap) -> Response {

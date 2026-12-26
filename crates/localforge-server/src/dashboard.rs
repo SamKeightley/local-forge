@@ -11,8 +11,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use futures_core::Stream;
-use localforge_core::{ApprovalDecision, PermissionTier};
+use localforge_core::{ApprovalDecision, AuditEvent, AuditOutcome, PermissionTier};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::StreamExt as _;
@@ -46,6 +47,11 @@ pub fn build_dashboard_router(state: AppState) -> Router {
         .route("/api/events", get(api_audit_stream))
         .route("/api/approvals", get(api_list_approvals))
         .route("/api/approvals/{id}", post(api_resolve_approval))
+        .route(
+            "/api/approvals/grants/{id}",
+            delete(api_revoke_approval_grant),
+        )
+        .route("/api/reverts/{id}", post(api_revert_mutation))
         .route("/api/auth/rotate-token", post(api_rotate_token))
         .route("/api/auth/rotate-pairing", post(api_rotate_pairing))
         .route("/api/oauth/clients/{client_id}", delete(api_revoke_client))
@@ -183,6 +189,8 @@ async fn api_overview(State(state): State<AppState>) -> impl IntoResponse {
         "oauth_clients": state.auth.list_clients(),
         "oauth_tokens": state.auth.list_active_tokens(),
         "pending_approvals": state.approvals.list_pending(),
+        "active_grants": state.approvals.list_active_grants(),
+        "reverts": state.reverts.list_recent(),
         "recent_audit": state.audit.recent(80),
     }))
 }
@@ -208,7 +216,10 @@ async fn api_add_repo(State(state): State<AppState>, Json(req): Json<AddRepoRequ
         req.tier,
         req.description.filter(|s| !s.trim().is_empty()),
     ) {
-        Ok(repo) => (StatusCode::CREATED, Json(repo)).into_response(),
+        Ok(repo) => {
+            state.mcp.notify_resources_changed();
+            (StatusCode::CREATED, Json(repo)).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
@@ -241,7 +252,10 @@ async fn api_update_repo(
         req.protect_env_files,
         req.require_approval,
     ) {
-        Ok(repo) => (StatusCode::OK, Json(repo)).into_response(),
+        Ok(repo) => {
+            state.mcp.notify_resources_changed();
+            (StatusCode::OK, Json(repo)).into_response()
+        }
         Err(err) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": err.to_string() })),
@@ -252,7 +266,10 @@ async fn api_update_repo(
 
 async fn api_remove_repo(State(state): State<AppState>, Path(name): Path<String>) -> Response {
     match state.registry.remove_repo(&name) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            state.mcp.notify_resources_changed();
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": err.to_string() })),
@@ -298,6 +315,8 @@ async fn api_list_approvals(State(state): State<AppState>) -> impl IntoResponse 
 #[derive(Debug, Deserialize)]
 struct ResolveApprovalRequest {
     decision: ApprovalDecision,
+    #[serde(default)]
+    note: Option<String>,
 }
 
 async fn api_resolve_approval(
@@ -305,10 +324,51 @@ async fn api_resolve_approval(
     Path(id): Path<Uuid>,
     Json(req): Json<ResolveApprovalRequest>,
 ) -> StatusCode {
-    if state.approvals.resolve(id, req.decision) {
+    if state
+        .approvals
+        .resolve_with_note(id, req.decision, req.note)
+    {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
+    }
+}
+
+async fn api_revoke_approval_grant(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> StatusCode {
+    if state.approvals.revoke_grant(id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn api_revert_mutation(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    match state.reverts.revert(id, &state.registry) {
+        Ok(summary) => {
+            state.audit.record(AuditEvent {
+                id: Uuid::new_v4(),
+                timestamp: Utc::now(),
+                actor: "owner:dashboard".to_owned(),
+                action: "revert:file".to_owned(),
+                repo: Some(summary.repo.clone()),
+                summary: format!(
+                    "Reverted {} change on {}",
+                    summary.tool, summary.relative_path
+                ),
+                duration_ms: 0,
+                outcome: AuditOutcome::Success,
+                revert_id: None,
+            });
+            (StatusCode::OK, Json(summary)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 

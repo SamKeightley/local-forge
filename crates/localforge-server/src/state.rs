@@ -3,7 +3,7 @@
 use std::sync::{Arc, RwLock};
 
 use localforge_auth::AuthStore;
-use localforge_core::{ApprovalBroker, AuditLog, TunnelKind, WorkspaceRegistry};
+use localforge_core::{ApprovalBroker, AuditLog, RevertStore, TunnelKind, WorkspaceRegistry};
 use localforge_mcp::McpServer;
 
 /// Shared state cloned across HTTP handlers.
@@ -19,6 +19,8 @@ pub struct AppState {
     pub audit: AuditLog,
     /// Live human-in-the-loop approval broker for mutating agent actions.
     pub approvals: ApprovalBroker,
+    /// Pre-mutation file snapshot store for 1-click Undo / Revert.
+    pub reverts: RevertStore,
     /// Active public base URL (updated once the tunnel finishes starting).
     public_url: Arc<RwLock<String>>,
     /// Active tunnel kind label.
@@ -42,9 +44,17 @@ impl AppState {
             auth,
             audit,
             approvals,
+            reverts: RevertStore::default(),
             public_url: Arc::new(RwLock::new(public_url.trim_end_matches('/').to_owned())),
             tunnel_kind,
         }
+    }
+
+    /// Attaches a shared [`RevertStore`] used by mutating filesystem tools.
+    #[must_use]
+    pub fn with_reverts(mut self, reverts: RevertStore) -> Self {
+        self.reverts = reverts;
+        self
     }
 
     /// Returns the current public base URL without a trailing slash.

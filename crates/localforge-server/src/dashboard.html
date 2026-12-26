@@ -100,6 +100,12 @@
       padding: 10px 12px; display: grid; gap: 4px;
     }
     .audit-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .diff-preview {
+      margin: 8px 0 0; padding: 10px 12px; border-radius: 8px;
+      background: #080d18; border: 1px solid var(--border);
+      font-family: var(--mono); font-size: 12px; line-height: 1.45;
+      max-height: 220px; overflow: auto; white-space: pre;
+    }
     .muted { color: var(--muted); font-size: 12px; }
     #toast {
       position: fixed; right: 20px; bottom: 20px; background: #0f172a; border: 1px solid var(--accent);
@@ -273,9 +279,11 @@
       const card = document.getElementById('approvals-card');
       const list = document.getElementById('approvals-list');
       const pending = state.pending_approvals || [];
-      document.getElementById('approvals-count').textContent = pending.length + ' pending';
+      const grants = state.active_grants || [];
+      document.getElementById('approvals-count').textContent =
+        pending.length + ' pending' + (grants.length ? ' · ' + grants.length + ' active 15m' : '');
       list.replaceChildren();
-      if (!pending.length) {
+      if (!pending.length && !grants.length) {
         card.style.display = 'none';
         return;
       }
@@ -283,6 +291,17 @@
       for (const item of pending) {
         const row = document.createElement('div');
         row.className = 'field';
+        row.style.alignItems = 'flex-start';
+        row.style.flexDirection = 'column';
+
+        const headerRow = document.createElement('div');
+        headerRow.style.display = 'flex';
+        headerRow.style.justifyContent = 'space-between';
+        headerRow.style.alignItems = 'center';
+        headerRow.style.width = '100%';
+        headerRow.style.gap = '10px';
+        headerRow.style.flexWrap = 'wrap';
+
         const left = document.createElement('div');
         const title = document.createElement('div');
         title.className = 'mono';
@@ -292,32 +311,80 @@
         sub.textContent = item.summary || '(no arguments)';
         left.append(title, sub);
 
+        const noteInput = document.createElement('input');
+        noteInput.placeholder = 'Optional feedback note to agent…';
+        noteInput.style.minWidth = '210px';
+
         const actions = document.createElement('div');
         actions.className = 'row-actions';
-        const approveBtn = document.createElement('button');
-        approveBtn.className = 'btn primary';
-        approveBtn.textContent = 'Approve';
-        approveBtn.addEventListener('click', () => resolveApproval(item.id, 'approve'));
         const denyBtn = document.createElement('button');
         denyBtn.className = 'btn danger';
         denyBtn.textContent = 'Deny';
-        denyBtn.addEventListener('click', () => resolveApproval(item.id, 'deny'));
-        actions.append(denyBtn, approveBtn);
-        row.append(left, actions);
+        denyBtn.addEventListener('click', () => resolveApproval(item.id, 'deny', noteInput.value));
+        const sessionBtn = document.createElement('button');
+        sessionBtn.className = 'btn';
+        sessionBtn.textContent = 'Allow 15m';
+        sessionBtn.title = 'Approve and auto-allow this tool on this repo for 15 minutes';
+        sessionBtn.addEventListener('click', () => resolveApproval(item.id, 'approve_session', noteInput.value));
+        const approveBtn = document.createElement('button');
+        approveBtn.className = 'btn primary';
+        approveBtn.textContent = 'Approve Once';
+        approveBtn.addEventListener('click', () => resolveApproval(item.id, 'approve', noteInput.value));
+        actions.append(noteInput, denyBtn, sessionBtn, approveBtn);
+
+        headerRow.append(left, actions);
+        row.appendChild(headerRow);
+
+        if (item.preview_diff) {
+          const pre = document.createElement('pre');
+          pre.className = 'diff-preview';
+          pre.style.width = '100%';
+          pre.textContent = item.preview_diff;
+          row.appendChild(pre);
+        }
+        list.appendChild(row);
+      }
+
+      for (const g of grants) {
+        const row = document.createElement('div');
+        row.className = 'field';
+        const left = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'mono';
+        title.textContent = '15m Grant: ' + g.tool + ' [' + g.repo + '] — ' + g.actor;
+        const sub = document.createElement('div');
+        sub.className = 'mono muted';
+        sub.textContent = 'Expires ' + new Date(g.expires_at).toLocaleTimeString();
+        left.append(title, sub);
+        const revokeBtn = document.createElement('button');
+        revokeBtn.className = 'btn danger';
+        revokeBtn.textContent = 'Revoke Grant';
+        revokeBtn.addEventListener('click', async () => {
+          const res = await fetch('/api/approvals/grants/' + encodeURIComponent(g.id), {
+            method: 'DELETE',
+            headers: CSRF_HEADER,
+          });
+          if (res.ok) {
+            toast('Revoked 15m grant');
+            loadOverview();
+          }
+        });
+        row.append(left, revokeBtn);
         list.appendChild(row);
       }
     }
 
     const CSRF_HEADER = { 'X-LocalForge-Dashboard': '1' };
 
-    async function resolveApproval(id, decision) {
+    async function resolveApproval(id, decision, note) {
+      const payload = note && note.trim() ? { decision, note: note.trim() } : { decision };
       const res = await fetch('/api/approvals/' + encodeURIComponent(id), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...CSRF_HEADER },
-        body: JSON.stringify({ decision }),
+        body: JSON.stringify(payload),
       });
       if (res.ok) {
-        toast(decision === 'approve' ? 'Approved action' : 'Denied action');
+        toast(decision === 'deny' ? 'Denied action' : 'Approved action');
         loadOverview();
       }
     }
@@ -500,6 +567,35 @@
       meta.className = 'muted';
       meta.textContent = ev.actor + ' · ' + new Date(ev.timestamp).toLocaleTimeString();
       right.append(meta, pill);
+
+      if (ev.revert_id) {
+        const cp = ((state && state.reverts) || []).find((r) => r.id === ev.revert_id);
+        if (!cp || !cp.reverted) {
+          const revBtn = document.createElement('button');
+          revBtn.className = 'btn danger';
+          revBtn.textContent = 'Revert';
+          revBtn.title = 'Restore file to its exact state before this tool call';
+          revBtn.addEventListener('click', async () => {
+            const res = await fetch('/api/reverts/' + encodeURIComponent(ev.revert_id), {
+              method: 'POST',
+              headers: CSRF_HEADER,
+            });
+            if (res.ok) {
+              toast('Reverted file change');
+              loadOverview();
+            } else {
+              const err = await res.json();
+              toast(err.error || 'Revert failed');
+            }
+          });
+          right.appendChild(revBtn);
+        } else {
+          const done = document.createElement('span');
+          done.className = 'muted';
+          done.textContent = 'Reverted';
+          right.appendChild(done);
+        }
+      }
 
       top.append(left, right);
       div.appendChild(top);

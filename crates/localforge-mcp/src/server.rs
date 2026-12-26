@@ -3,21 +3,20 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use localforge_core::{
-    ApprovalBroker, ApprovalDecision, AuditEvent, AuditLog, AuditOutcome, WorkspaceRegistry,
-};
+use localforge_core::{ApprovalBroker, AuditEvent, AuditLog, AuditOutcome, WorkspaceRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::error::{McpError, McpResult};
 use crate::protocol::{
     CallToolParams, CallToolResult, GetPromptParams, GetPromptResult, ImplementationInfo,
-    InitializeParams, InitializeResult, JsonRpcRequest, JsonRpcResponse,
+    InitializeParams, InitializeResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     PREFERRED_PROTOCOL_VERSION, PromptDefinition, ReadResourceParams, ReadResourceResult,
     ResourceDefinition, ResourceTemplate, SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities,
     ToolDefinition,
@@ -26,19 +25,86 @@ use crate::protocol::{
 /// Boxed `Send` future returned by dynamic MCP handlers.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Contextual metadata passed into every tool execution.
+/// Contextual metadata and side-channel emitters passed into every tool execution.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     /// Authenticated caller identity (OAuth client name, Bearer token label, or `"stdio"`).
     pub actor: String,
     /// Optional MCP session identifier.
     pub session_id: Option<String>,
+    /// Optional client-supplied `_meta.progressToken` for live progress notifications.
+    pub progress_token: Option<Value>,
+    revert_id: Arc<Mutex<Option<Uuid>>>,
+    notifications: broadcast::Sender<JsonRpcNotification>,
+}
+
+impl ToolContext {
+    /// Creates a fresh [`ToolContext`] bound to `notifications`.
+    pub fn new(
+        actor: String,
+        session_id: Option<String>,
+        progress_token: Option<Value>,
+        notifications: broadcast::Sender<JsonRpcNotification>,
+    ) -> Self {
+        Self {
+            actor,
+            session_id,
+            progress_token,
+            revert_id: Arc::new(Mutex::new(None)),
+            notifications,
+        }
+    }
+
+    /// Associates a 1-click revert checkpoint ID with the resulting [`AuditEvent`].
+    pub fn record_revert(&self, id: Uuid) {
+        if let Ok(mut guard) = self.revert_id.lock() {
+            *guard = Some(id);
+        }
+    }
+
+    /// Consumes any recorded revert checkpoint ID after tool completion.
+    pub fn take_revert_id(&self) -> Option<Uuid> {
+        self.revert_id.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Pushes an MCP `notifications/progress` frame to active SSE subscribers.
+    pub fn emit_progress(&self, progress: f64, total: Option<f64>, message: impl Into<String>) {
+        let token = self
+            .progress_token
+            .clone()
+            .unwrap_or_else(|| json!("localforge-progress"));
+        let mut payload = serde_json::Map::new();
+        payload.insert("progressToken".to_owned(), token);
+        payload.insert("progress".to_owned(), json!(progress));
+        if let Some(tot) = total {
+            payload.insert("total".to_owned(), json!(tot));
+        }
+        payload.insert("message".to_owned(), json!(message.into()));
+        let _ = self.notifications.send(JsonRpcNotification::new(
+            "notifications/progress",
+            Some(Value::Object(payload)),
+        ));
+    }
+
+    /// Broadcasts `notifications/resources/list_changed` to active SSE subscribers.
+    pub fn notify_resources_changed(&self) {
+        let _ = self.notifications.send(JsonRpcNotification::new(
+            "notifications/resources/list_changed",
+            None,
+        ));
+    }
 }
 
 /// Trait implemented by any callable MCP tool.
 pub trait ToolHandler: Send + Sync {
     /// Returns the static MCP tool definition and JSON Schema.
     fn definition(&self) -> ToolDefinition;
+
+    /// Computes an optional dry-run unified diff or command preview before
+    /// interactive user approval is requested.
+    fn preview(&self, _args: &Value) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
 
     /// Executes the tool with parsed JSON arguments and caller context.
     fn call(&self, args: Value, ctx: ToolContext) -> BoxFuture<'_, CallToolResult>;
@@ -110,6 +176,7 @@ pub struct McpServer {
     resources: Option<Arc<dyn ResourceHandler>>,
     prompts: Option<Arc<dyn PromptHandler>>,
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
+    notifications: broadcast::Sender<JsonRpcNotification>,
     audit: AuditLog,
     registry: Option<WorkspaceRegistry>,
     approvals: Option<ApprovalBroker>,
@@ -133,6 +200,7 @@ impl McpServer {
             order.push(def.name.clone());
             map.insert(def.name, handler);
         }
+        let (notifications, _) = broadcast::channel(128);
 
         Self {
             server_info: ImplementationInfo {
@@ -145,10 +213,33 @@ impl McpServer {
             resources,
             prompts,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            notifications,
             audit,
             registry: None,
             approvals: None,
         }
+    }
+
+    /// Subscribes to live server-to-client JSON-RPC notifications for Streamable HTTP SSE.
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<JsonRpcNotification> {
+        self.notifications.subscribe()
+    }
+
+    /// Broadcasts `notifications/resources/list_changed` to connected MCP clients
+    /// (e.g. whenever repositories or permission tiers change in the UI).
+    pub fn notify_resources_changed(&self) {
+        let _ = self.notifications.send(JsonRpcNotification::new(
+            "notifications/resources/list_changed",
+            None,
+        ));
+    }
+
+    /// Broadcasts `notifications/tools/list_changed` to connected MCP clients.
+    pub fn notify_tools_changed(&self) {
+        let _ = self.notifications.send(JsonRpcNotification::new(
+            "notifications/tools/list_changed",
+            None,
+        ));
     }
 
     /// Attaches a [`WorkspaceRegistry`] so `require_approval = true` repositories
@@ -425,13 +516,14 @@ impl McpServer {
             summary: format!("Session started for {client_name} (MCP {negotiated})"),
             duration_ms: 0,
             outcome: AuditOutcome::Success,
+            revert_id: None,
         });
 
         let result = InitializeResult {
             protocol_version: negotiated,
             capabilities: ServerCapabilities {
-                tools: json!({ "listChanged": false }),
-                resources: json!({ "subscribe": false, "listChanged": false }),
+                tools: json!({ "listChanged": true }),
+                resources: json!({ "subscribe": false, "listChanged": true }),
                 prompts: json!({ "listChanged": false }),
             },
             server_info: self.server_info.clone(),
@@ -457,6 +549,8 @@ impl McpServer {
                 McpError::InvalidParams("missing tools/call params".to_owned()).to_json_rpc(),
             );
         };
+
+        let progress_token = params_value.pointer("/_meta/progressToken").cloned();
 
         let params: CallToolParams = match serde_json::from_value(params_value) {
             Ok(parsed) => parsed,
@@ -489,6 +583,7 @@ impl McpServer {
                 actor,
                 &params.name,
                 repo_hint.as_deref(),
+                &params.arguments,
                 &arg_summary,
                 started,
             )
@@ -500,11 +595,18 @@ impl McpServer {
             );
         }
 
-        let ctx = ToolContext {
-            actor: actor.to_owned(),
-            session_id: session_id.map(str::to_owned),
+        let ctx = ToolContext::new(
+            actor.to_owned(),
+            session_id.map(str::to_owned),
+            progress_token,
+            self.notifications.clone(),
+        );
+        let tool_result = handler.call(params.arguments, ctx.clone()).await;
+        let revert_id = if tool_result.is_error {
+            None
+        } else {
+            ctx.take_revert_id()
         };
-        let tool_result = handler.call(params.arguments, ctx).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let outcome = if tool_result.is_error {
@@ -517,6 +619,7 @@ impl McpServer {
                 .unwrap_or_default();
             if first_text.contains("not permitted")
                 || first_text.contains("denied by policy")
+                || first_text.contains("denied by local owner")
                 || first_text.contains("currently disabled")
             {
                 AuditOutcome::Denied
@@ -536,18 +639,21 @@ impl McpServer {
             summary: arg_summary,
             duration_ms,
             outcome,
+            revert_id,
         });
 
         let value = serde_json::to_value(tool_result).unwrap_or(Value::Null);
         JsonRpcResponse::ok(request.id, value)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn check_interactive_approval(
         &self,
         handler: &dyn ToolHandler,
         actor: &str,
         tool_name: &str,
         repo_name: Option<&str>,
+        raw_args: &Value,
         arg_summary: &str,
         started: Instant,
     ) -> Option<CallToolResult> {
@@ -583,25 +689,35 @@ impl McpServer {
                 summary: format!("Blocked (no active approval UI): {arg_summary}"),
                 duration_ms,
                 outcome: AuditOutcome::Denied,
+                revert_id: None,
             });
             return Some(CallToolResult::error(
                 "action was denied by policy: repository requires interactive approval, but no approval UI/dashboard is active",
             ));
         };
 
-        let decision = broker
-            .request_approval(
+        let preview = handler.preview(raw_args).await;
+        let outcome = broker
+            .request_approval_with_preview(
                 actor.to_owned(),
                 tool_name.to_owned(),
                 repo_name.to_owned(),
                 arg_summary.to_owned(),
+                preview,
             )
             .await;
-        if decision == ApprovalDecision::Approve {
+        if outcome.allowed {
             return None;
         }
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let err_msg = outcome.note.as_deref().map_or_else(
+            || {
+                "action was denied by policy (rejected or timed out in local approval prompt)"
+                    .to_owned()
+            },
+            |note| format!("action was denied by local owner: {note}"),
+        );
         self.audit.record(AuditEvent {
             id: Uuid::new_v4(),
             timestamp: Utc::now(),
@@ -611,10 +727,9 @@ impl McpServer {
             summary: format!("Denied by owner: {arg_summary}"),
             duration_ms,
             outcome: AuditOutcome::Denied,
+            revert_id: None,
         });
-        Some(CallToolResult::error(
-            "action was denied by policy (rejected or timed out in local approval prompt)",
-        ))
+        Some(CallToolResult::error(err_msg))
     }
 
     async fn handle_resource_read(&self, request: JsonRpcRequest, actor: &str) -> JsonRpcResponse {
@@ -655,6 +770,7 @@ impl McpServer {
                     summary: params.uri,
                     duration_ms,
                     outcome: AuditOutcome::Success,
+                    revert_id: None,
                 });
                 JsonRpcResponse::ok(
                     request.id,

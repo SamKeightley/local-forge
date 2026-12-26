@@ -13,9 +13,10 @@ pub mod stdio;
 
 pub use error::{McpError, McpResult};
 pub use protocol::{
-    CallToolResult, ContentBlock, GetPromptResult, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
-    PromptArgument, PromptDefinition, PromptMessage, ReadResourceResult, RequestId,
-    ResourceContents, ResourceDefinition, ResourceTemplate, ToolAnnotations, ToolDefinition,
+    CallToolResult, ContentBlock, GetPromptResult, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, PromptArgument, PromptDefinition, PromptMessage,
+    ReadResourceResult, RequestId, ResourceContents, ResourceDefinition, ResourceTemplate,
+    ToolAnnotations, ToolDefinition,
 };
 pub use server::{
     BoxFuture, McpServer, PromptHandler, ResourceHandler, SessionInfo, ToolContext, ToolHandler,

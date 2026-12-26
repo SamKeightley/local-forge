@@ -8,12 +8,13 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use localforge_auth::{AuthStore, generate_bearer_token};
 use localforge_core::{
-    ApprovalBroker, ApprovalDecision, AuditLog, Config, PermissionTier, TunnelKind,
+    ApprovalBroker, ApprovalDecision, AuditLog, Config, PermissionTier, RevertStore, TunnelKind,
     WorkspaceRegistry,
 };
 use localforge_server::{AppState, build_dashboard_router, build_mcp_router};
-use localforge_tools::build_mcp_server;
+use localforge_tools::{build_mcp_server, build_mcp_server_with_reverts};
 use serde_json::{Value, json};
+use tokio_stream::StreamExt as _;
 use tower::ServiceExt as _;
 
 async fn body_json(body: Body) -> Value {
@@ -626,4 +627,399 @@ async fn require_approval_fails_closed_without_broker_and_read_file_rejects_inve
             .and_then(Value::as_bool),
         Some(true)
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn diff_preview_session_grant_denial_note_and_file_revert_workflow() {
+    let dir = tempfile::tempdir().ok();
+    assert!(dir.is_some());
+    let Some(dir) = dir else { return };
+    let target_file = dir.path().join("lib.rs");
+    assert!(std::fs::write(&target_file, "pub fn answer() -> u32 {\n    41\n}\n").is_ok());
+
+    let registry = WorkspaceRegistry::new(Config::default(), None);
+    assert!(
+        registry
+            .add_repo(
+                "guarded".to_owned(),
+                dir.path().to_path_buf(),
+                PermissionTier::Dev,
+                None
+            )
+            .is_ok()
+    );
+    assert!(
+        registry
+            .update_repo("guarded", None, None, None, Some(true))
+            .is_ok()
+    );
+
+    let audit = AuditLog::default();
+    let approvals = ApprovalBroker::default();
+    let reverts = RevertStore::default();
+    let token = generate_bearer_token();
+    let auth = AuthStore::new(token.clone());
+    let mcp = build_mcp_server_with_reverts(
+        registry.clone(),
+        audit.clone(),
+        Some(approvals.clone()),
+        reverts.clone(),
+    );
+    let state = AppState::new(
+        mcp,
+        registry,
+        auth,
+        audit,
+        approvals.clone(),
+        "http://127.0.0.1:7878",
+        TunnelKind::None,
+    )
+    .with_reverts(reverts);
+
+    let mcp_app = build_mcp_router(state.clone());
+    let dash_app = build_dashboard_router(state);
+
+    // 1. First edit_file generates a unified diff preview; deny with an owner note.
+    let mcp_first = mcp_app.clone();
+    let tok_first = token.clone();
+    let first_task = tokio::spawn(async move {
+        send_mcp(
+            &mcp_first,
+            Some(&tok_first),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "edit_file",
+                    "arguments": {
+                        "repo": "guarded",
+                        "path": "lib.rs",
+                        "old_text": "    41",
+                        "new_text": "    99"
+                    }
+                }
+            }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let pending = approvals.list_pending();
+    assert_eq!(pending.len(), 1);
+    let preview = pending[0].preview_diff.as_deref().unwrap_or_default();
+    assert!(preview.contains("-    41"));
+    assert!(preview.contains("+    99"));
+
+    let deny_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/approvals/{}", pending[0].id))
+        .header(header::HOST, "127.0.0.1:7879")
+        .header("x-localforge-dashboard", "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "decision": ApprovalDecision::Deny,
+                "note": "Use 42 instead of 99"
+            })
+            .to_string(),
+        ));
+    assert!(deny_req.is_ok());
+    if let Ok(req) = deny_req {
+        let Ok(resp) = dash_app.clone().oneshot(req).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    if let Ok(resp) = first_task.await {
+        let body = body_json(resp.into_body()).await;
+        assert_eq!(
+            body.pointer("/result/isError").and_then(Value::as_bool),
+            Some(true)
+        );
+        let err_text = body
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(err_text.contains("Use 42 instead of 99"));
+    }
+
+    // 2. Second edit_file approved with ApproveSession (15-minute grant).
+    let mcp_second = mcp_app.clone();
+    let tok_second = token.clone();
+    let second_task = tokio::spawn(async move {
+        send_mcp(
+            &mcp_second,
+            Some(&tok_second),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "edit_file",
+                    "arguments": {
+                        "repo": "guarded",
+                        "path": "lib.rs",
+                        "old_text": "    41",
+                        "new_text": "    42"
+                    }
+                }
+            }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let pending2 = approvals.list_pending();
+    assert_eq!(pending2.len(), 1);
+    let session_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/approvals/{}", pending2[0].id))
+        .header(header::HOST, "127.0.0.1:7879")
+        .header("x-localforge-dashboard", "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "decision": ApprovalDecision::ApproveSession }).to_string(),
+        ));
+    assert!(session_req.is_ok());
+    if let Ok(req) = session_req {
+        let Ok(resp) = dash_app.clone().oneshot(req).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+    let _ = second_task.await;
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap_or_default(),
+        "pub fn answer() -> u32 {\n    42\n}\n"
+    );
+
+    // 3. Third edit_file auto-approves immediately under the active 15m grant!
+    let auto_resp = send_mcp(
+        &mcp_app,
+        Some(&token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "edit_file",
+                "arguments": {
+                    "repo": "guarded",
+                    "path": "lib.rs",
+                    "old_text": "    42",
+                    "new_text": "    43"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(auto_resp.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap_or_default(),
+        "pub fn answer() -> u32 {\n    43\n}\n"
+    );
+
+    // 4. Revert the latest edit via Dashboard /api/reverts/{id} -> restores 42, then revoke grant.
+    let ov_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/overview")
+        .body(Body::empty());
+    assert!(ov_req.is_ok());
+    if let Ok(req) = ov_req {
+        let Ok(resp) = dash_app.clone().oneshot(req).await;
+        let ov = body_json(resp.into_body()).await;
+        let latest_revert_id = ov
+            .pointer("/recent_audit/0/revert_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        assert_ne!(latest_revert_id, "");
+
+        let rev_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/reverts/{latest_revert_id}"))
+            .header(header::HOST, "127.0.0.1:7879")
+            .header("x-localforge-dashboard", "1")
+            .body(Body::empty());
+        assert!(rev_req.is_ok());
+        if let Ok(revert_http_req) = rev_req {
+            let Ok(revert_http_resp) = dash_app.clone().oneshot(revert_http_req).await;
+            assert_eq!(revert_http_resp.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap_or_default(),
+            "pub fn answer() -> u32 {\n    42\n}\n"
+        );
+
+        let grant_id = ov
+            .pointer("/active_grants/0/id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        assert_ne!(grant_id, "");
+        let revoke_req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/approvals/grants/{grant_id}"))
+            .header(header::HOST, "127.0.0.1:7879")
+            .header("x-localforge-dashboard", "1")
+            .body(Body::empty());
+        assert!(revoke_req.is_ok());
+        if let Ok(revoke_http_req) = revoke_req {
+            let Ok(revoke_http_resp) = dash_app.oneshot(revoke_http_req).await;
+            assert_eq!(revoke_http_resp.status(), StatusCode::NO_CONTENT);
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn mcp_2025_06_18_structured_content_file_outline_and_live_sse_notifications() {
+    let dir = tempfile::tempdir().ok();
+    assert!(dir.is_some());
+    let Some(dir) = dir else { return };
+    assert!(
+        std::fs::write(
+            dir.path().join("engine.rs"),
+            "pub struct Engine {\n    pub workers: usize,\n}\n\npub fn boot_engine() -> bool {\n    true\n}\n"
+        )
+        .is_ok()
+    );
+
+    let registry = WorkspaceRegistry::new(Config::default(), None);
+    assert!(
+        registry
+            .add_repo(
+                "core".to_owned(),
+                dir.path().to_path_buf(),
+                PermissionTier::ReadOnly,
+                None
+            )
+            .is_ok()
+    );
+
+    let audit = AuditLog::default();
+    let approvals = ApprovalBroker::default();
+    let token = generate_bearer_token();
+    let auth = AuthStore::new(token.clone());
+    let mcp = build_mcp_server(registry.clone(), audit.clone(), Some(approvals.clone()));
+    let state = AppState::new(
+        mcp,
+        registry,
+        auth,
+        audit,
+        approvals,
+        "http://127.0.0.1:7878",
+        TunnelKind::None,
+    );
+    let mcp_app = build_mcp_router(state.clone());
+    let dash_app = build_dashboard_router(state);
+
+    // 1. Initialize negotiates 2025-06-18 and advertises listChanged capabilities.
+    let init = send_mcp(
+        &mcp_app,
+        Some(&token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "clientInfo": { "name": "gemini", "version": "2.5" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init.status(), StatusCode::OK);
+    let init_json = body_json(init.into_body()).await;
+    assert_eq!(
+        init_json
+            .pointer("/result/protocolVersion")
+            .and_then(Value::as_str),
+        Some("2025-06-18")
+    );
+    assert_eq!(
+        init_json
+            .pointer("/result/capabilities/resources/listChanged")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // 2. tools/list exposes all 34 tools; file_outline returns typed structuredContent.
+    let list_resp = send_mcp(
+        &mcp_app,
+        Some(&token),
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    let list_json = body_json(list_resp.into_body()).await;
+    assert_eq!(
+        list_json
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(34)
+    );
+
+    let outline_resp = send_mcp(
+        &mcp_app,
+        Some(&token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "file_outline",
+                "arguments": { "repo": "core", "path": "engine.rs" }
+            }
+        }),
+    )
+    .await;
+    let outline_json = body_json(outline_resp.into_body()).await;
+    let symbols = outline_json
+        .pointer("/result/structuredContent/symbols")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(symbols, 2);
+
+    // 3. Open GET /mcp SSE stream and verify notifications/resources/list_changed arrives when repo updates.
+    let sse_req = Request::builder()
+        .method(Method::GET)
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty());
+    assert!(sse_req.is_ok());
+    if let Ok(req) = sse_req {
+        let Ok(sse_resp) = mcp_app.oneshot(req).await;
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let mut data_stream = sse_resp.into_body().into_data_stream();
+
+        let patch_req = Request::builder()
+            .method(Method::PATCH)
+            .uri("/api/repos/core")
+            .header(header::HOST, "127.0.0.1:7879")
+            .header("x-localforge-dashboard", "1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "require_approval": true }).to_string()));
+        assert!(patch_req.is_ok());
+        if let Ok(patch_http_req) = patch_req {
+            let Ok(patch_http_resp) = dash_app.oneshot(patch_http_req).await;
+            assert_eq!(patch_http_resp.status(), StatusCode::OK);
+        }
+
+        let next_chunk =
+            tokio::time::timeout(std::time::Duration::from_secs(2), data_stream.next()).await;
+        assert!(next_chunk.is_ok());
+        let frame_bytes = next_chunk
+            .ok()
+            .flatten()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let frame_text = String::from_utf8_lossy(&frame_bytes);
+        assert!(frame_text.contains("notifications/resources/list_changed"));
+    }
 }

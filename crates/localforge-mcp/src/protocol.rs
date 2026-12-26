@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Latest MCP protocol version preferred by this server.
-pub const PREFERRED_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const PREFERRED_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Supported MCP protocol revisions negotiated during `initialize`.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -79,6 +79,29 @@ impl JsonRpcResponse {
             id,
             result: None,
             error: Some(error),
+        }
+    }
+}
+
+/// Outgoing server-initiated JSON-RPC 2.0 notification pushed over Streamable HTTP SSE.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcNotification {
+    /// Always `"2.0"`.
+    pub jsonrpc: String,
+    /// Notification method (e.g. `"notifications/resources/list_changed"` or `"notifications/progress"`).
+    pub method: String,
+    /// Optional JSON parameters object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+impl JsonRpcNotification {
+    /// Constructs a new JSON-RPC 2.0 notification frame.
+    pub fn new(method: impl Into<String>, params: Option<Value>) -> Self {
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            method: method.into(),
+            params,
         }
     }
 }
@@ -195,6 +218,9 @@ pub enum ContentBlock {
 pub struct CallToolResult {
     /// Ordered list of content blocks returned to the agent.
     pub content: Vec<ContentBlock>,
+    /// Optional MCP `2025-06-18` typed structured JSON object mirroring the tool result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<Value>,
     /// Whether the tool invocation resulted in a tool-level error.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
@@ -205,14 +231,20 @@ impl CallToolResult {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             content: vec![ContentBlock::Text { text: text.into() }],
+            structured_content: None,
             is_error: false,
         }
     }
 
-    /// Creates a successful tool result serialized as pretty JSON text.
+    /// Creates a successful tool result serialized as both pretty JSON text and
+    /// MCP `2025-06-18` `structuredContent` (when `value` is a JSON object).
     pub fn json(value: &Value) -> Self {
         let rendered = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-        Self::text(rendered)
+        Self {
+            content: vec![ContentBlock::Text { text: rendered }],
+            structured_content: value.is_object().then(|| value.clone()),
+            is_error: false,
+        }
     }
 
     /// Creates a tool-level error result (soft error visible to the agent).
@@ -221,6 +253,7 @@ impl CallToolResult {
             content: vec![ContentBlock::Text {
                 text: message.into(),
             }],
+            structured_content: None,
             is_error: true,
         }
     }

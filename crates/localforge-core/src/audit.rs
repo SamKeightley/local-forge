@@ -40,6 +40,9 @@ pub struct AuditEvent {
     pub duration_ms: u64,
     /// Final outcome of the operation.
     pub outcome: AuditOutcome,
+    /// Optional 1-click revert checkpoint ID captured prior to a file mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert_id: Option<Uuid>,
 }
 
 /// Thread-safe, ring-buffered audit log with real-time broadcast streaming
