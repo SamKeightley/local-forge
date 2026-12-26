@@ -21,6 +21,22 @@ const ACCESS_TOKEN_TTL_HOURS: i64 = 24;
 const AUTH_CODE_TTL_MINUTES: i64 = 5;
 /// Default lifetime of refresh tokens (30 days).
 const REFRESH_TOKEN_TTL_DAYS: i64 = 30;
+/// Maximum number of dynamically registered OAuth clients retained in memory.
+const MAX_REGISTERED_CLIENTS: usize = 128;
+/// Maximum length of a registered client display name.
+const MAX_CLIENT_NAME_LEN: usize = 128;
+/// Maximum redirect URIs permitted per registered client.
+const MAX_REDIRECT_URIS_PER_CLIENT: usize = 8;
+/// Maximum length of any single redirect URI.
+const MAX_REDIRECT_URI_LEN: usize = 2048;
+/// Maximum outstanding authorization codes retained concurrently.
+const MAX_AUTH_CODES: usize = 256;
+/// Maximum concurrent active access tokens retained per client.
+const MAX_ACCESS_TOKENS_PER_CLIENT: usize = 8;
+/// Maximum total active access tokens across all clients.
+const MAX_TOTAL_ACCESS_TOKENS: usize = 512;
+/// Maximum total active refresh tokens across all clients.
+const MAX_TOTAL_REFRESH_TOKENS: usize = 512;
 
 /// Verified identity extracted from an `Authorization: Bearer <token>` header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +200,7 @@ struct IssuedAccessToken {
 
 #[derive(Debug, Clone)]
 struct IssuedRefreshToken {
+    token_id: Uuid,
     token_hash: [u8; 32],
     client_id: String,
     client_name: String,
@@ -340,6 +357,11 @@ impl AuthStore {
         // Consume the one-shot window immediately so only a single connector pairs.
         guard.pairing_window_until = None;
         guard.auth_codes.retain(|_, v| v.expires_at > now);
+        if guard.auth_codes.len() >= MAX_AUTH_CODES {
+            return Err(AuthError::InvalidRequest(
+                "too many pending authorization codes".to_owned(),
+            ));
+        }
 
         let code = format!("lf_code_{}", random_url_safe(24));
         let effective_scope = if scope.trim().is_empty() {
@@ -411,22 +433,26 @@ impl AuthStore {
                 "redirect_uris must contain at least one URI".to_owned(),
             ));
         }
+        if req.redirect_uris.len() > MAX_REDIRECT_URIS_PER_CLIENT {
+            return Err(AuthError::InvalidRequest(format!(
+                "redirect_uris exceeds maximum of {MAX_REDIRECT_URIS_PER_CLIENT} entries"
+            )));
+        }
         for uri in &req.redirect_uris {
-            let valid_scheme = uri.starts_with("https://")
-                || uri.starts_with("http://localhost")
-                || uri.starts_with("http://127.0.0.1");
-            if !valid_scheme {
+            if uri.len() > MAX_REDIRECT_URI_LEN || !is_safe_redirect_uri(uri) {
                 return Err(AuthError::InvalidRequest(format!(
-                    "redirect_uri '{uri}' must use https:// or localhost http://"
+                    "redirect_uri '{uri}' must be a valid https:// or loopback http:// URI without fragments"
                 )));
             }
         }
 
-        let client_id = format!("lf_cid_{}", random_url_safe(18));
-        let client_name = req
+        let raw_name = req
             .client_name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "MCP Cloud Client".to_owned());
+        let client_name: String = raw_name.trim().chars().take(MAX_CLIENT_NAME_LEN).collect();
+
+        let client_id = format!("lf_cid_{}", random_url_safe(18));
         let now = Utc::now();
 
         let record = RegisteredClient {
@@ -437,6 +463,11 @@ impl AuthStore {
         };
 
         let mut guard = self.inner.write().map_err(|_| AuthError::LockError)?;
+        if guard.clients.len() >= MAX_REGISTERED_CLIENTS {
+            return Err(AuthError::InvalidRequest(
+                "maximum registered OAuth clients reached; revoke unused clients first".to_owned(),
+            ));
+        }
         guard.clients.insert(client_id.clone(), record);
 
         Ok(ClientRegistrationResponse {
@@ -537,6 +568,11 @@ impl AuthStore {
         // Prune expired authorization codes opportunistically.
         let now = Utc::now();
         guard.auth_codes.retain(|_, v| v.expires_at > now);
+        if guard.auth_codes.len() >= MAX_AUTH_CODES {
+            return Err(AuthError::InvalidRequest(
+                "too many pending authorization codes".to_owned(),
+            ));
+        }
 
         let code = format!("lf_code_{}", random_url_safe(24));
         let effective_scope = if scope.trim().is_empty() {
@@ -588,18 +624,20 @@ impl AuthStore {
 
         let is_manual = client_id == guard.manual_client_id;
         if is_manual {
-            // Manual connector UIs authenticate via client_secret and/or PKCE S256.
+            // Built-in confidential manual connector ALWAYS requires its client_secret,
+            // and additionally enforces PKCE S256 whenever a code_challenge was bound.
             let secret_ok = client_secret
                 .is_some_and(|sec| constant_time_str_eq(sec, &guard.manual_client_secret));
-            let pkce_ok = !auth_code.code_challenge.is_empty()
-                && code_verifier.is_some_and(|v| {
+            if !secret_ok {
+                return Err(AuthError::InvalidClient);
+            }
+            if !auth_code.code_challenge.is_empty() {
+                let pkce_ok = code_verifier.is_some_and(|v| {
                     constant_time_str_eq(&pkce_s256(v), &auth_code.code_challenge)
                 });
-            if !auth_code.code_challenge.is_empty() && !pkce_ok {
-                return Err(AuthError::InvalidGrant);
-            }
-            if !secret_ok && !pkce_ok {
-                return Err(AuthError::InvalidClient);
+                if !pkce_ok {
+                    return Err(AuthError::InvalidGrant);
+                }
             }
         } else {
             let Some(verifier) = code_verifier else {
@@ -725,6 +763,35 @@ impl AuthStore {
                 }
             })
             .collect();
+
+        // Surface the built-in manual connector whenever it holds active access or refresh tokens.
+        let manual_access = guard
+            .access_tokens
+            .iter()
+            .filter(|t| t.client_id == guard.manual_client_id && t.expires_at > now)
+            .count();
+        let manual_refresh = guard
+            .refresh_tokens
+            .iter()
+            .filter(|t| t.client_id == guard.manual_client_id && t.expires_at > now)
+            .count();
+        if manual_access > 0 || manual_refresh > 0 {
+            let earliest = guard
+                .access_tokens
+                .iter()
+                .filter(|t| t.client_id == guard.manual_client_id)
+                .map(|t| t.created_at)
+                .min()
+                .unwrap_or(now);
+            out.push(OAuthClientSummary {
+                client_id: guard.manual_client_id.clone(),
+                client_name: "Custom MCP Connector".to_owned(),
+                redirect_uris: Vec::new(),
+                registered_at: earliest,
+                active_tokens: manual_access,
+            });
+        }
+
         out.sort_by_key(|a| std::cmp::Reverse(a.registered_at));
         out
     }
@@ -752,23 +819,34 @@ impl AuthStore {
         out
     }
 
-    /// Revokes a specific OAuth access token by its public `token_id`.
+    /// Revokes a specific OAuth access token by its public `token_id` along with
+    /// its paired refresh token so the revoked session cannot mint new tokens.
     pub fn revoke_token(&self, token_id: Uuid) -> bool {
         self.inner.write().is_ok_and(|mut guard| {
-            let before = guard.access_tokens.len();
+            let before_access = guard.access_tokens.len();
+            let before_refresh = guard.refresh_tokens.len();
             guard.access_tokens.retain(|t| t.token_id != token_id);
-            guard.access_tokens.len() != before
+            guard.refresh_tokens.retain(|t| t.token_id != token_id);
+            guard.access_tokens.len() != before_access
+                || guard.refresh_tokens.len() != before_refresh
         })
     }
 
-    /// Revokes all tokens associated with an OAuth `client_id` and removes the client.
+    /// Revokes all tokens associated with an OAuth `client_id` and removes any
+    /// dynamic registration for that client.
     pub fn revoke_client(&self, client_id: &str) -> bool {
         self.inner.write().is_ok_and(|mut guard| {
-            let removed = guard.clients.remove(client_id).is_some();
+            let removed_client = guard.clients.remove(client_id).is_some();
+            let before_access = guard.access_tokens.len();
+            let before_refresh = guard.refresh_tokens.len();
+            let before_codes = guard.auth_codes.len();
             guard.access_tokens.retain(|t| t.client_id != client_id);
             guard.refresh_tokens.retain(|t| t.client_id != client_id);
             guard.auth_codes.retain(|_, c| c.client_id != client_id);
-            removed
+            removed_client
+                || guard.access_tokens.len() != before_access
+                || guard.refresh_tokens.len() != before_refresh
+                || guard.auth_codes.len() != before_codes
         })
     }
 }
@@ -802,12 +880,38 @@ fn issue_token_pair(
     guard.access_tokens.retain(|t| t.expires_at > now);
     guard.refresh_tokens.retain(|t| t.expires_at > now);
 
+    // Cap active access tokens per client (evicting oldest) to prevent unbounded refresh-loop growth.
+    let mut per_client = guard
+        .access_tokens
+        .iter()
+        .filter(|t| t.client_id == client_id)
+        .count();
+    while per_client >= MAX_ACCESS_TOKENS_PER_CLIENT {
+        if let Some(idx) = guard
+            .access_tokens
+            .iter()
+            .position(|t| t.client_id == client_id)
+        {
+            guard.access_tokens.remove(idx);
+            per_client -= 1;
+        } else {
+            break;
+        }
+    }
+    while guard.access_tokens.len() >= MAX_TOTAL_ACCESS_TOKENS {
+        guard.access_tokens.remove(0);
+    }
+    while guard.refresh_tokens.len() >= MAX_TOTAL_REFRESH_TOKENS {
+        guard.refresh_tokens.remove(0);
+    }
+
+    let token_id = Uuid::new_v4();
     let access_token = format!("lf_oat_{}", random_url_safe(32));
     let refresh_token = format!("lf_ort_{}", random_url_safe(32));
     let expires_in = Duration::hours(ACCESS_TOKEN_TTL_HOURS).num_seconds();
 
     guard.access_tokens.push(IssuedAccessToken {
-        token_id: Uuid::new_v4(),
+        token_id,
         token_hash: sha256_bytes(&access_token),
         client_id: client_id.clone(),
         client_name: client_name.clone(),
@@ -817,6 +921,7 @@ fn issue_token_pair(
     });
 
     guard.refresh_tokens.push(IssuedRefreshToken {
+        token_id,
         token_hash: sha256_bytes(&refresh_token),
         client_id,
         client_name,
@@ -851,10 +956,66 @@ fn pkce_s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
-fn is_safe_redirect_uri(uri: &str) -> bool {
-    uri.starts_with("https://")
-        || uri.starts_with("http://localhost")
-        || uri.starts_with("http://127.0.0.1")
+/// Validates that an OAuth redirect URI uses `https://` with a non-empty host
+/// or exact `http://` loopback (`localhost`, `127.0.0.1`, `[::1]`), with no
+/// `#fragment`, userinfo (`@`), or control/whitespace characters.
+pub fn is_safe_redirect_uri(uri: &str) -> bool {
+    if uri.is_empty()
+        || uri.len() > MAX_REDIRECT_URI_LEN
+        || uri.contains('#')
+        || uri
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+
+    let (is_https, rest) = if let Some(r) = uri.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = uri.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
+
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    let (host, port_opt) =
+        if let Some(bracket_end) = authority.strip_prefix('[').and_then(|s| s.find(']')) {
+            let host_part = &authority[..=bracket_end + 1];
+            let after = &authority[bracket_end + 2..];
+            let port = if after.is_empty() {
+                None
+            } else if let Some(p) = after.strip_prefix(':') {
+                Some(p)
+            } else {
+                return false;
+            };
+            (host_part, port)
+        } else if let Some((h, p)) = authority.split_once(':') {
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+
+    if let Some(port) = port_opt
+        && (port.is_empty() || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+
+    if is_https {
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+    } else {
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+    }
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
@@ -940,6 +1101,82 @@ mod tests {
                     assert!(store.revoke_client(&reg.client_id));
                     assert!(store.verify_bearer(&tokens.access_token).is_none());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn redirect_uri_blocks_loopback_prefix_bypass_and_fragments() {
+        assert!(is_safe_redirect_uri("https://gemini.google.com/cb"));
+        assert!(is_safe_redirect_uri("http://localhost:8080/cb"));
+        assert!(is_safe_redirect_uri("http://127.0.0.1:3000/cb"));
+        assert!(is_safe_redirect_uri("http://[::1]:3000/cb"));
+
+        assert!(!is_safe_redirect_uri("http://localhost.evil.com/cb"));
+        assert!(!is_safe_redirect_uri("http://127.0.0.1.evil.com/cb"));
+        assert!(!is_safe_redirect_uri("http://localhost@evil.com/cb"));
+        assert!(!is_safe_redirect_uri("https://gemini.google.com/cb#frag"));
+        assert!(!is_safe_redirect_uri("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn manual_client_requires_secret_and_revoke_token_kills_refresh() {
+        let store = AuthStore::new(generate_bearer_token());
+        let (cid, csec) = store.manual_oauth_credentials();
+        let verifier = "pkce-verifier-with-plenty-of-entropy-for-manual-client-123456";
+        let challenge = pkce_s256(verifier);
+
+        // Missing client_secret must be rejected even with valid PKCE verifier.
+        let code1 = store.approve_authorization(
+            &cid,
+            "https://gemini.google.com/cb",
+            &challenge,
+            "S256",
+            "mcp:tools",
+            &store.pairing_code(),
+        );
+        assert!(code1.is_ok());
+        if let Ok(code1) = code1 {
+            let res = store.exchange_authorization_code(
+                &code1,
+                &cid,
+                None,
+                "https://gemini.google.com/cb",
+                Some(verifier),
+            );
+            assert!(matches!(res, Err(AuthError::InvalidClient)));
+        }
+
+        // Valid secret + PKCE issues tokens, surfaces in list_clients(), and revoke_token kills refresh.
+        let code2 = store.approve_authorization(
+            &cid,
+            "https://gemini.google.com/cb",
+            &challenge,
+            "S256",
+            "mcp:tools",
+            &store.pairing_code(),
+        );
+        assert!(code2.is_ok());
+        if let Ok(code2) = code2 {
+            let tokens = store.exchange_authorization_code(
+                &code2,
+                &cid,
+                Some(&csec),
+                "https://gemini.google.com/cb",
+                Some(verifier),
+            );
+            assert!(tokens.is_ok());
+            if let Ok(tokens) = tokens {
+                assert!(store.list_clients().iter().any(|c| c.client_id == cid));
+                let active = store.list_active_tokens();
+                assert_eq!(active.len(), 1);
+                assert!(store.revoke_token(active[0].token_id));
+                assert!(store.verify_bearer(&tokens.access_token).is_none());
+                assert!(
+                    store
+                        .exchange_refresh_token(&tokens.refresh_token, Some(&cid))
+                        .is_err()
+                );
             }
         }
     }

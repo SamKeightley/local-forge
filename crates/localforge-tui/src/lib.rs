@@ -333,6 +333,7 @@ fn handle_key(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_tab_action(
     state: &mut TuiState,
     controller: &BridgeController,
@@ -344,12 +345,18 @@ fn handle_tab_action(
             if let Some(item) = snap.pending_approvals.get(state.selected) {
                 match code {
                     KeyCode::Char('a') | KeyCode::Enter => {
-                        let _ = controller.resolve_approval(item.id, ApprovalDecision::Approve);
-                        state.notify(format!("Approved {} [{}]", item.tool, item.repo));
+                        if controller.resolve_approval(item.id, ApprovalDecision::Approve) {
+                            state.notify(format!("Approved {} [{}]", item.tool, item.repo));
+                        } else {
+                            state.notify("Approval already resolved or expired");
+                        }
                     }
                     KeyCode::Char('d') => {
-                        let _ = controller.resolve_approval(item.id, ApprovalDecision::Deny);
-                        state.notify(format!("Denied {} [{}]", item.tool, item.repo));
+                        if controller.resolve_approval(item.id, ApprovalDecision::Deny) {
+                            state.notify(format!("Denied {} [{}]", item.tool, item.repo));
+                        } else {
+                            state.notify("Approval already resolved or expired");
+                        }
                     }
                     _ => {}
                 }
@@ -360,12 +367,14 @@ fn handle_tab_action(
                 match code {
                     KeyCode::Char(' ') => {
                         let next = !repo.enabled;
-                        let _ = controller.update_repo(&repo.name, Some(next), None, None, None);
-                        state.notify(format!(
-                            "{} -> {}",
-                            repo.name,
-                            if next { "enabled" } else { "disabled" }
-                        ));
+                        match controller.update_repo(&repo.name, Some(next), None, None, None) {
+                            Ok(_) => state.notify(format!(
+                                "{} -> {}",
+                                repo.name,
+                                if next { "enabled" } else { "disabled" }
+                            )),
+                            Err(err) => state.notify(format!("Failed updating repo: {err}")),
+                        }
                     }
                     KeyCode::Char('p') => {
                         let next = match repo.tier {
@@ -373,26 +382,32 @@ fn handle_tab_action(
                             PermissionTier::Dev => PermissionTier::Full,
                             PermissionTier::Full => PermissionTier::ReadOnly,
                         };
-                        let _ = controller.update_repo(&repo.name, None, Some(next), None, None);
-                        state.notify(format!("{} tier -> {next}", repo.name));
+                        match controller.update_repo(&repo.name, None, Some(next), None, None) {
+                            Ok(_) => state.notify(format!("{} tier -> {next}", repo.name)),
+                            Err(err) => state.notify(format!("Failed updating tier: {err}")),
+                        }
                     }
                     KeyCode::Char('g') => {
                         let next = !repo.require_approval;
-                        let _ = controller.update_repo(&repo.name, None, None, None, Some(next));
-                        state.notify(format!(
-                            "{} Approve Writes -> {}",
-                            repo.name,
-                            if next { "ON" } else { "OFF" }
-                        ));
+                        match controller.update_repo(&repo.name, None, None, None, Some(next)) {
+                            Ok(_) => state.notify(format!(
+                                "{} Approve Writes -> {}",
+                                repo.name,
+                                if next { "ON" } else { "OFF" }
+                            )),
+                            Err(err) => state.notify(format!("Failed updating policy: {err}")),
+                        }
                     }
                     KeyCode::Char('e') => {
                         let next = !repo.protect_env_files;
-                        let _ = controller.update_repo(&repo.name, None, None, Some(next), None);
-                        state.notify(format!(
-                            "{} .env guard -> {}",
-                            repo.name,
-                            if next { "ON" } else { "OFF" }
-                        ));
+                        match controller.update_repo(&repo.name, None, None, Some(next), None) {
+                            Ok(_) => state.notify(format!(
+                                "{} .env guard -> {}",
+                                repo.name,
+                                if next { "ON" } else { "OFF" }
+                            )),
+                            Err(err) => state.notify(format!("Failed updating .env guard: {err}")),
+                        }
                     }
                     _ => {}
                 }
@@ -409,13 +424,19 @@ fn handle_tab_action(
             if code == KeyCode::Char('x') {
                 if state.selected < snap.oauth_clients.len() {
                     let client = &snap.oauth_clients[state.selected];
-                    let _ = controller.revoke_oauth_client(&client.client_id);
-                    state.notify(format!("Revoked OAuth client '{}'", client.client_name));
+                    if controller.revoke_oauth_client(&client.client_id) {
+                        state.notify(format!("Revoked OAuth client '{}'", client.client_name));
+                    } else {
+                        state.notify("OAuth client was already revoked");
+                    }
                 } else {
                     let s_idx = state.selected - snap.oauth_clients.len();
                     if let Some(session) = snap.sessions.get(s_idx) {
-                        let _ = controller.terminate_session(&session.id);
-                        state.notify(format!("Ended session '{}'", session.client_name));
+                        if controller.terminate_session(&session.id) {
+                            state.notify(format!("Ended session '{}'", session.client_name));
+                        } else {
+                            state.notify("Session already ended");
+                        }
                     }
                 }
             }

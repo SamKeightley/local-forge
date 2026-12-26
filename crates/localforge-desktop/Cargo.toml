@@ -24,5 +24,4 @@ localforge-server.workspace = true
 localforge-ui.workspace = true
 rfd.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true

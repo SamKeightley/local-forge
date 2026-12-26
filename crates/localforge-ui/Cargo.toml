@@ -1,6 +1,6 @@
 [package]
 name = "localforge-ui"
-description = "Shared egui design system (Smoked Gunmetal dark & Mist Pewter light palettes, tokens, cards, chips, and controls) for LocalForge."
+description = "Shared egui design system (Obsidian Slate dark & Alabaster Mist light palettes, tokens, cards, chips, and controls) for LocalForge."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

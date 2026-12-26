@@ -1,18 +1,35 @@
-//! Zero-install automatic provisioning of the official `cloudflared` binary.
+//! Zero-install automatic provisioning of the pinned official `cloudflared` binary.
 //!
 //! Checks `PATH` first, then `<data_local_dir>/localforge/bin/cloudflared(.exe)`.
-//! If missing, downloads the official platform binary directly from Cloudflare's
-//! GitHub releases so users get working `https://*.trycloudflare.com` tunnels
-//! with zero manual installation or `PATH` changes.
+//! If missing, downloads the pinned official release directly over HTTPS-only
+//! transport, verifies its exact SHA-256 checksum before writing or extracting,
+//! and atomically moves the verified binary into place.
 
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tracing::info;
+use uuid::Uuid;
 
 use crate::{TunnelError, TunnelResult};
+
+/// Pinned official `cloudflared` release tag verified against Cloudflare's SHA-256 checksums.
+const CLOUDFLARED_VERSION: &str = "2026.12.2";
+
+/// Maximum permitted download size for a single `cloudflared` artifact (128 MiB).
+const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+
+/// Minimum sanity size for a `cloudflared` binary/archive (1 MiB).
+const MIN_DOWNLOAD_BYTES: usize = 1024 * 1024;
+
+struct DownloadSpec {
+    url: &'static str,
+    expected_sha256: &'static str,
+    is_tgz: bool,
+}
 
 /// Returns the managed local binary path where `LocalForge` caches `cloudflared`.
 pub fn managed_cloudflared_path() -> PathBuf {
@@ -44,13 +61,13 @@ pub async fn find_existing_cloudflared(configured_bin: Option<&str>) -> Option<P
     None
 }
 
-/// Resolves `cloudflared` or downloads the official Cloudflare release binary into
-/// `LocalForge`'s managed cache if it is not installed yet.
+/// Resolves `cloudflared` or downloads the pinned, SHA-256-verified official
+/// Cloudflare release binary into `LocalForge`'s managed cache if missing.
 ///
 /// # Errors
 ///
-/// Returns [`TunnelError`] if the current OS/architecture has no official binary
-/// mapping or the download fails.
+/// Returns [`TunnelError`] if the current OS/architecture has no pinned binary
+/// mapping, the download fails, or SHA-256 verification does not match.
 pub async fn resolve_or_install_cloudflared(configured_bin: Option<&str>) -> TunnelResult<PathBuf> {
     if let Some(found) = find_existing_cloudflared(configured_bin).await {
         return Ok(found);
@@ -59,36 +76,44 @@ pub async fn resolve_or_install_cloudflared(configured_bin: Option<&str>) -> Tun
     install_managed_cloudflared().await
 }
 
-/// Downloads the official `cloudflared` release binary for this platform into
-/// [`managed_cloudflared_path`].
+/// Downloads the pinned official `cloudflared` release binary for this platform,
+/// verifies its SHA-256 checksum, and installs it atomically into [`managed_cloudflared_path`].
 ///
 /// # Errors
 ///
-/// Returns [`TunnelError::ProcessFailed`] on network or filesystem errors.
+/// Returns [`TunnelError::ProcessFailed`] on network, checksum, archive, or filesystem errors.
+#[allow(clippy::too_many_lines)]
 pub async fn install_managed_cloudflared() -> TunnelResult<PathBuf> {
-    let (url, is_tgz) = official_download_spec().ok_or_else(|| {
+    let spec = official_download_spec().ok_or_else(|| {
         TunnelError::ProcessFailed(
             "automatic cloudflared download is not available for this OS/architecture; install cloudflared manually".to_owned(),
         )
     })?;
 
     let target = managed_cloudflared_path();
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| {
-            TunnelError::ProcessFailed(format!("failed to create managed bin directory: {e}"))
-        })?;
-    }
+    let dest_dir = target
+        .parent()
+        .ok_or_else(|| TunnelError::ProcessFailed("invalid target directory".to_owned()))?;
+    tokio::fs::create_dir_all(dest_dir).await.map_err(|e| {
+        TunnelError::ProcessFailed(format!("failed to create managed bin directory: {e}"))
+    })?;
 
-    info!(url = url, dest = %target.display(), "Downloading official cloudflared binary for zero-setup HTTPS tunneling");
+    info!(
+        version = CLOUDFLARED_VERSION,
+        url = spec.url,
+        dest = %target.display(),
+        "Downloading pinned official cloudflared binary"
+    );
 
     let client = reqwest::Client::builder()
+        .https_only(true)
         .timeout(Duration::from_secs(120))
         .user_agent(concat!("localforge/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| TunnelError::ProcessFailed(format!("HTTP client error: {e}")))?;
 
-    let resp =
-        client.get(url).send().await.map_err(|e| {
+    let mut resp =
+        client.get(spec.url).send().await.map_err(|e| {
             TunnelError::ProcessFailed(format!("failed to download cloudflared: {e}"))
         })?;
 
@@ -99,30 +124,73 @@ pub async fn install_managed_cloudflared() -> TunnelResult<PathBuf> {
         )));
     }
 
-    let bytes = resp.bytes().await.map_err(|e| {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
         TunnelError::ProcessFailed(format!("failed reading cloudflared download stream: {e}"))
-    })?;
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+            return Err(TunnelError::ProcessFailed(
+                "downloaded cloudflared artifact exceeded 128 MiB safety limit".to_owned(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
-    if bytes.len() < 1024 * 1024 {
+    if bytes.len() < MIN_DOWNLOAD_BYTES {
         return Err(TunnelError::ProcessFailed(
             "downloaded cloudflared artifact was unexpectedly small".to_owned(),
         ));
     }
 
-    if is_tgz {
-        let archive_path = target.with_extension("tgz");
+    let actual_sha256 = hex::encode(Sha256::digest(&bytes));
+    if !actual_sha256.eq_ignore_ascii_case(spec.expected_sha256) {
+        return Err(TunnelError::ProcessFailed(format!(
+            "cloudflared SHA-256 verification failed: expected {}, got {actual_sha256}",
+            spec.expected_sha256
+        )));
+    }
+
+    let nonce = Uuid::new_v4();
+    if spec.is_tgz {
+        let archive_path = dest_dir.join(format!(".cloudflared-{nonce}.tgz"));
+        let extract_dir = dest_dir.join(format!(".cloudflared-extract-{nonce}"));
+        tokio::fs::create_dir_all(&extract_dir).await.map_err(|e| {
+            TunnelError::ProcessFailed(format!("failed creating extraction temp dir: {e}"))
+        })?;
         tokio::fs::write(&archive_path, &bytes).await.map_err(|e| {
             TunnelError::ProcessFailed(format!("failed saving cloudflared archive: {e}"))
         })?;
-        let dest_dir = target
-            .parent()
-            .ok_or_else(|| TunnelError::ProcessFailed("invalid target directory".to_owned()))?;
+
+        // Inspect archive member paths before extraction to prevent tar-slip / symlink attacks.
+        let list_out = Command::new("tar")
+            .args(["-tzf", &archive_path.to_string_lossy()])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|e| {
+                TunnelError::ProcessFailed(format!("failed inspecting archive contents: {e}"))
+            })?;
+        let members = String::from_utf8_lossy(&list_out.stdout);
+        let safe_members = list_out.status.success()
+            && !members.trim().is_empty()
+            && members.lines().all(|line| {
+                let trimmed = line.trim().trim_start_matches("./");
+                trimmed == "cloudflared"
+            });
+        if !safe_members {
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+            return Err(TunnelError::ProcessFailed(
+                "cloudflared archive contained unexpected or unsafe member paths".to_owned(),
+            ));
+        }
+
         let status = Command::new("tar")
             .args([
                 "-xzf",
                 &archive_path.to_string_lossy(),
                 "-C",
-                &dest_dir.to_string_lossy(),
+                &extract_dir.to_string_lossy(),
             ])
             .stdin(Stdio::null())
             .status()
@@ -130,31 +198,55 @@ pub async fn install_managed_cloudflared() -> TunnelResult<PathBuf> {
             .map_err(|e| TunnelError::ProcessFailed(format!("failed extracting archive: {e}")))?;
         let _ = tokio::fs::remove_file(&archive_path).await;
         if !status.success() {
+            let _ = tokio::fs::remove_dir_all(&extract_dir).await;
             return Err(TunnelError::ProcessFailed(
                 "tar failed while extracting cloudflared archive".to_owned(),
             ));
         }
+
+        let extracted_bin = extract_dir.join("cloudflared");
+        set_executable_before_rename(&extracted_bin).await?;
+        let rename_res = tokio::fs::rename(&extracted_bin, &target).await;
+        let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+        rename_res.map_err(|e| {
+            TunnelError::ProcessFailed(format!("failed finalizing cloudflared binary: {e}"))
+        })?;
     } else {
-        let tmp = target.with_extension("download");
+        let tmp = dest_dir.join(format!(".cloudflared-{nonce}.download"));
         tokio::fs::write(&tmp, &bytes).await.map_err(|e| {
             TunnelError::ProcessFailed(format!("failed writing cloudflared binary: {e}"))
         })?;
-        tokio::fs::rename(&tmp, &target).await.map_err(|e| {
-            TunnelError::ProcessFailed(format!("failed finalizing cloudflared binary: {e}"))
-        })?;
+        set_executable_before_rename(&tmp).await?;
+        if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(TunnelError::ProcessFailed(format!(
+                "failed finalizing cloudflared binary: {e}"
+            )));
+        }
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let perms = std::fs::Permissions::from_mode(0o755);
-        tokio::fs::set_permissions(&target, perms)
-            .await
-            .map_err(|e| TunnelError::ProcessFailed(format!("chmod failed: {e}")))?;
-    }
-
-    info!(dest = %target.display(), "Managed cloudflared binary ready");
+    info!(
+        version = CLOUDFLARED_VERSION,
+        sha256 = spec.expected_sha256,
+        dest = %target.display(),
+        "Verified managed cloudflared binary ready"
+    );
     Ok(target)
+}
+
+#[cfg(unix)]
+async fn set_executable_before_rename(path: &std::path::Path) -> TunnelResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let perms = std::fs::Permissions::from_mode(0o755);
+    tokio::fs::set_permissions(path, perms)
+        .await
+        .map_err(|e| TunnelError::ProcessFailed(format!("chmod failed: {e}")))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unused_async)]
+async fn set_executable_before_rename(_path: &std::path::Path) -> TunnelResult<()> {
+    Ok(())
 }
 
 async fn is_runnable(bin: &str) -> bool {
@@ -168,37 +260,43 @@ async fn is_runnable(bin: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-const fn official_download_spec() -> Option<(&'static str, bool)> {
+const fn official_download_spec() -> Option<DownloadSpec> {
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Some((
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
-            false,
-        ))
+        Some(DownloadSpec {
+            url: "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe",
+            expected_sha256: "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264",
+            is_tgz: false,
+        })
     } else if cfg!(all(target_os = "windows", target_arch = "x86")) {
-        Some((
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-386.exe",
-            false,
-        ))
+        Some(DownloadSpec {
+            url: "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-386.exe",
+            expected_sha256: "017709a6d7e6bebb1e6691a0e856002a78ba1431531a31495ce85a04c69305b1",
+            is_tgz: false,
+        })
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some((
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-            false,
-        ))
+        Some(DownloadSpec {
+            url: "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64",
+            expected_sha256: "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2",
+            is_tgz: false,
+        })
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some((
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64",
-            false,
-        ))
+        Some(DownloadSpec {
+            url: "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-arm64",
+            expected_sha256: "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947",
+            is_tgz: false,
+        })
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some((
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz",
-            true,
-        ))
+        Some(DownloadSpec {
+            url: "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-darwin-arm64.tgz",
+            expected_sha256: "fc141a98e7ea45a691b9c5b72fde614b1e5f17bf4ae3e499084a8da6d6595082",
+            is_tgz: true,
+        })
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Some((
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz",
-            true,
-        ))
+        Some(DownloadSpec {
+            url: "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-darwin-amd64.tgz",
+            expected_sha256: "9baf2bba0c2d8e7cf4e78e7a452cd69a045d4c02d4b46e2267d2bb8e5230bbe7",
+            is_tgz: true,
+        })
     } else {
         None
     }

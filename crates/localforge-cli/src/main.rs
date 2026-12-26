@@ -158,8 +158,10 @@ impl From<TunnelArg> for TunnelKind {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let is_quiet_stdout = matches!(cli.command, Commands::Stdio | Commands::Tui);
-    init_tracing(is_quiet_stdout);
+    if !matches!(cli.command, Commands::Tui) {
+        let is_quiet_stdout = matches!(cli.command, Commands::Stdio);
+        init_tracing(is_quiet_stdout);
+    }
 
     let config_path = cli.config.unwrap_or_else(Config::default_path);
 
@@ -515,51 +517,13 @@ async fn cmd_doctor(config_path: &Path) -> Result<(), String> {
     println!("LocalForge Environment Diagnostics\n");
     println!("Config file : {}", config_path.display());
 
-    let checks = [
-        ("git", vec!["--version"], "Required for Git tools"),
-        (
-            "gh",
-            vec!["--version"],
-            "Required for GitHub PR/Issue/Actions tools",
-        ),
-        (
-            "cloudflared",
-            vec!["--version"],
-            "Required for zero-account Cloudflare Quick/Named Tunnels",
-        ),
-        (
-            "tailscale",
-            vec!["version"],
-            "Optional for permanent Tailscale Funnel URLs",
-        ),
-    ];
-
-    for (bin, args, purpose) in checks {
-        let output = tokio::process::Command::new(bin).args(&args).output().await;
-        match output {
-            Ok(out) if out.status.success() => {
-                let first_line = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("installed")
-                    .trim()
-                    .to_owned();
-                println!("  [OK]      {bin:<12} {first_line}");
-            }
-            _ => {
-                println!("  [MISSING] {bin:<12} {purpose}");
-            }
-        }
-    }
-
-    let gh_auth = tokio::process::Command::new("gh")
-        .args(["auth", "status"])
-        .output()
-        .await;
-    match gh_auth {
-        Ok(out) if out.status.success() => println!("  [OK]      gh auth      authenticated"),
-        Ok(_) => println!("  [WARN]    gh auth      not logged in (run `gh auth login`)"),
-        Err(_) => {}
+    let checks = localforge_server::run_toolchain_doctor().await;
+    for check in checks {
+        let badge = if check.installed { "OK" } else { "MISSING" };
+        println!(
+            "  [{badge:<7}] {:<12} {} ({})",
+            check.name, check.detail, check.purpose
+        );
     }
 
     let cfg = Config::load(config_path).map_err(|e| e.to_string())?;
