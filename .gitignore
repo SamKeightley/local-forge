@@ -5,3 +5,4 @@ Cargo.lock
 *.swo
 .env
 .localforge/
+.agents/handoff.md
