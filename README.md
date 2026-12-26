@@ -12,7 +12,7 @@
   - Per-repository permission tiers: `read-only`, `dev` (edit + test + worktrees + local Git), and `full` (+ allowlisted commands, `git push`, GitHub writes).
   - Canonical path sandboxing blocking `..` traversal, symlink escapes, `.git` internals, and `.env*` secrets.
   - Direct argument-vector subprocess execution (never invokes `sh -c` or `cmd /C`), timeouts, and bounded output sizes.
-- **Idiomatic, Safe Rust:** `#![forbid(unsafe_code)]`, strict `clippy` pedantic/nursery lints, `rustfmt`, MSRV `1.85`, and full Rustdoc coverage across every crate.
+- **Idiomatic, Safe Rust:** `#![forbid(unsafe_code)]`, strict `clippy` pedantic/nursery lints, `rustfmt`, MSRV `1.88`, and full Rustdoc coverage across every crate.
 
 ## Quickstart
 
