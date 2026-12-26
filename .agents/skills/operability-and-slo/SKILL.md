@@ -1,9 +1,6 @@
 ---
 name: operability-and-slo
-description: >-
-  Gates production readiness across OpenTelemetry trace propagation, metric
-  cardinality caps, multi-burn-rate SLO alerts, degraded safe-mode tiers,
-  graceful shutdown draining, and verified backup-restore drills. Use before launches.
+description: Use before service launches or traffic shifts to gate OTel traces, metric cardinality, SLO burn alerts, graceful drain, and backups.
 ---
 
 # Operability & SLO Production-Readiness Gate

@@ -1,10 +1,6 @@
 ---
 name: eval-and-tool-audit
-description: >-
-  Audits AI pipelines, local model inference code, and MCP or CLI agent tools
-  for golden eval ratchets, SHA-256 safe weight loading, quantization drift
-  gates, Lethal Trifecta prompt-injection boundaries, and token-frugal tool
-  schemas. Use before shipping prompt, model, retrieval, or agent tool changes.
+description: Use before shipping prompt, model, RAG, or MCP/CLI tool changes to audit golden evals, safe weights, injection bounds, and schemas.
 ---
 
 # Convergent AI Pipeline & Agent Tool Audit

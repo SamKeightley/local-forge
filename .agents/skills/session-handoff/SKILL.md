@@ -1,10 +1,6 @@
 ---
 name: session-handoff
-description: >-
-  Use this skill when a conversation grows long (approaching context rot),
-  when pausing mid-task, or before switching to a fresh session or different
-  coding agent, writing a concise ephemeral .agents/handoff.md for seamless
-  continuation.
+description: Use when pausing mid-task, switching agents, or nearing context limits to write a provenance-clean .agents/handoff.md checkpoint.
 ---
 
 # Session Handoff
