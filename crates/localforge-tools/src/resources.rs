@@ -139,9 +139,12 @@ impl ResourceHandler for LocalForgeResources {
                 let target = sandbox
                     .resolve_existing(rel_path)
                     .map_err(|e| McpError::InvalidParams(e.to_string()))?;
-                let text = tokio::fs::read_to_string(target.absolute())
-                    .await
-                    .map_err(|e| McpError::Internal(format!("failed to read file: {e}")))?;
+                let text = crate::fs::read_bounded_utf8_file(
+                    target.absolute(),
+                    crate::fs::MAX_READ_FILE_BYTES,
+                )
+                .await
+                .map_err(McpError::InvalidParams)?;
                 return Ok(ReadResourceResult {
                     contents: vec![ResourceContents {
                         uri: uri_owned,

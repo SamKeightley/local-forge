@@ -75,26 +75,60 @@ impl Config {
         Ok(parsed)
     }
 
-    /// Persists this configuration to `path`, creating parent directories as needed.
+    /// Persists this configuration atomically to `path`, creating parent
+    /// directories as needed and restricting Unix permissions to `0o600`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::ConfigSerialize`] or [`CoreError::Io`] on failure.
     pub fn save(&self, path: &Path) -> CoreResult<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|source| CoreError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
+        use std::io::Write;
 
-        let serialized = toml::to_string_pretty(self)?;
-        std::fs::write(path, serialized).map_err(|source| CoreError::Io {
-            path: path.to_path_buf(),
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|source| CoreError::Io {
+            path: parent.to_path_buf(),
             source,
         })?;
+
+        let serialized = toml::to_string_pretty(self)?;
+        let file_name = path.file_name().map_or_else(
+            || "config.toml".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4()));
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(source) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CoreError::Io {
+                path: tmp_path,
+                source,
+            });
+        }
+
+        if let Err(source) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
         Ok(())
     }
 }

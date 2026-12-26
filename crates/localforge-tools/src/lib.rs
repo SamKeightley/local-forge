@@ -59,6 +59,6 @@ pub fn build_mcp_server(
     if let Some(broker) = approvals {
         server.with_approval_broker(registry, broker)
     } else {
-        server
+        server.with_registry(registry)
     }
 }

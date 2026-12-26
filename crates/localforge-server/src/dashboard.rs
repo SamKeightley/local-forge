@@ -4,8 +4,9 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -22,10 +23,16 @@ use crate::state::AppState;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
+/// Custom request header required on all mutating `/api/*` dashboard requests
+/// to defeat simple cross-site `<form>` and `no-cors` CSRF attacks.
+pub const DASHBOARD_CSRF_HEADER: &str = "x-localforge-dashboard";
+
 /// Builds the localhost-only administration Web Dashboard router.
 ///
 /// Always bind this router strictly to `127.0.0.1` and never expose it through
-/// a public tunnel.
+/// a public tunnel. Enforces strict loopback `Host` validation (blocking DNS
+/// rebinding), `Origin`/`Sec-Fetch-Site` verification, and a custom CSRF header
+/// on all mutating `/api/*` endpoints.
 pub fn build_dashboard_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_page))
@@ -44,7 +51,118 @@ pub fn build_dashboard_router(state: AppState) -> Router {
         .route("/api/oauth/clients/{client_id}", delete(api_revoke_client))
         .route("/api/oauth/tokens/{token_id}", delete(api_revoke_token))
         .route("/api/sessions/{session_id}", delete(api_terminate_session))
+        .layer(middleware::from_fn(dashboard_security_guard))
         .with_state(state)
+}
+
+async fn dashboard_security_guard(req: Request, next: Next) -> Response {
+    let headers = req.headers();
+
+    // 1. Strict loopback Host header validation (blocks DNS rebinding attacks).
+    if let Some(host_val) = headers.get(header::HOST)
+        && !is_loopback_host_header(host_val)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden: non-loopback Host header" })),
+        )
+            .into_response();
+    }
+
+    // 2. Reject any cross-origin Origin header.
+    if let Some(origin_val) = headers.get(header::ORIGIN)
+        && !is_loopback_origin_header(origin_val)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden: cross-origin request blocked" })),
+        )
+            .into_response();
+    }
+
+    // 3. Reject cross-site Fetch Metadata requests.
+    if let Some(sec_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !matches!(sec_site, "same-origin" | "none")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden: cross-site request blocked" })),
+        )
+            .into_response();
+    }
+
+    // 4. Require explicit custom header on all mutating /api/* endpoints (blocks form/no-cors CSRF).
+    let is_mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PATCH | Method::PUT | Method::DELETE
+    );
+    if is_mutating
+        && req.uri().path().starts_with("/api/")
+        && headers
+            .get(DASHBOARD_CSRF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            != Some("1")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden: missing X-LocalForge-Dashboard CSRF header" })),
+        )
+            .into_response();
+    }
+
+    next.run(req).await
+}
+
+fn is_loopback_host_header(val: &HeaderValue) -> bool {
+    let Ok(raw) = val.to_str() else {
+        return false;
+    };
+    is_loopback_authority(raw.trim())
+}
+
+fn is_loopback_origin_header(val: &HeaderValue) -> bool {
+    let Ok(raw) = val.to_str() else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let Some(authority) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    is_loopback_authority(authority)
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains(['/', '@', '?', '#']) {
+        return false;
+    }
+    let (host, port_opt) =
+        if let Some(bracket_end) = authority.strip_prefix('[').and_then(|s| s.find(']')) {
+            let host_part = &authority[..=bracket_end + 1];
+            let after = &authority[bracket_end + 2..];
+            let port = if after.is_empty() {
+                None
+            } else if let Some(p) = after.strip_prefix(':') {
+                Some(p)
+            } else {
+                return false;
+            };
+            (host_part, port)
+        } else if let Some((h, p)) = authority.split_once(':') {
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+
+    if let Some(port) = port_opt
+        && (port.is_empty() || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
 }
 
 async fn index_page() -> Html<&'static str> {
