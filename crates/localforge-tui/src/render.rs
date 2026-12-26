@@ -221,15 +221,25 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &Bri
 
 fn draw_approvals(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &BridgeSnapshot) {
     if snap.pending_approvals.is_empty() {
-        let empty = Paragraph::new(Line::from(Span::styled(
-            "No pending agent actions. Toggle 'Approve Writes' ([g] on the Repos tab) to review mutations live.",
-            Style::default().fg(MUTED),
-        )))
-        .block(panel("Pending Agent Approvals"))
-        .wrap(Wrap { trim: true });
+        let msg = if snap.active_grants.is_empty() {
+            "No pending agent actions. Toggle 'Approve Writes' ([g] on the Repos tab) to review mutations live.".to_owned()
+        } else {
+            format!(
+                "No pending agent actions ({} active 15-minute auto-approval grant(s) in effect).",
+                snap.active_grants.len()
+            )
+        };
+        let empty = Paragraph::new(Line::from(Span::styled(msg, Style::default().fg(MUTED))))
+            .block(panel("Pending Agent Approvals"))
+            .wrap(Wrap { trim: true });
         frame.render_widget(empty, area);
         return;
     }
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .split(area);
 
     let rows: Vec<Row<'_>> = snap
         .pending_approvals
@@ -269,9 +279,42 @@ fn draw_approvals(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &Br
         Row::new(["Time", "Actor", "Repo", "Tool", "Arguments"])
             .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
     )
-    .block(panel("Pending Agent Approvals  ([a] Approve · [d] Deny)"));
+    .block(panel(
+        "Pending Agent Approvals  ([a] Approve · [m] Allow 15m · [d] Deny)",
+    ));
     let mut table_state = TableState::default().with_selected(Some(state.selected));
-    frame.render_stateful_widget(table, area, &mut table_state);
+    frame.render_stateful_widget(table, split[0], &mut table_state);
+
+    let preview_lines: Vec<Line<'_>> =
+        snap.pending_approvals
+            .get(state.selected)
+            .map_or_else(Vec::new, |item| {
+                let raw = item
+                    .preview_diff
+                    .as_deref()
+                    .unwrap_or(item.summary.as_str());
+                raw.lines()
+                    .take(40)
+                    .map(|line| {
+                        let color = if line.starts_with("+++") || line.starts_with("---") {
+                            MUTED
+                        } else if line.starts_with('+') {
+                            SUCCESS
+                        } else if line.starts_with('-') {
+                            DANGER
+                        } else if line.starts_with("@@") || line.starts_with("$ ") {
+                            PRIMARY
+                        } else {
+                            TEXT
+                        };
+                        Line::from(Span::styled(line.to_owned(), Style::default().fg(color)))
+                    })
+                    .collect()
+            });
+    let preview = Paragraph::new(preview_lines)
+        .block(panel("Pre-Execution Diff / Command Preview"))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(preview, split[1]);
 }
 
 fn draw_repos(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &BridgeSnapshot) {
@@ -360,7 +403,7 @@ fn draw_activity(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &Bri
         .collect();
 
     let title = format!(
-        "Live Activity  (Filter: {} — press [f] to cycle)",
+        "Live Activity  (Filter: {} — [f] cycle · [u] Undo/Revert file)",
         state.filter.label()
     );
 
@@ -390,11 +433,22 @@ fn draw_activity(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &Bri
             } else {
                 Style::default()
             };
+            let can_revert = ev.revert_id.is_some_and(|id| {
+                snap.reverts
+                    .iter()
+                    .find(|r| r.id == id)
+                    .is_none_or(|r| !r.reverted)
+            });
+            let action_label = if can_revert {
+                format!("{} [undo]", ev.action)
+            } else {
+                ev.action.clone()
+            };
             Row::new(vec![
                 Cell::from(ev.timestamp.format("%H:%M:%S").to_string())
                     .style(Style::default().fg(MUTED)),
                 Cell::from(label).style(Style::default().fg(color)),
-                Cell::from(ev.action.clone()).style(Style::default().fg(TEXT)),
+                Cell::from(action_label).style(Style::default().fg(TEXT)),
                 Cell::from(ev.repo.clone().unwrap_or_else(|| "—".to_owned()))
                     .style(Style::default().fg(PRIMARY)),
                 Cell::from(format!("{}ms", ev.duration_ms)).style(Style::default().fg(MUTED)),
