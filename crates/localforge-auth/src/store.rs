@@ -1,6 +1,7 @@
 //! OAuth 2.1 + PKCE S256 + Dynamic Client Registration and Bearer token store.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use base64::Engine as _;
@@ -170,7 +171,7 @@ pub struct OAuthTokenSummary {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct RegisteredClient {
     client_id: String,
     client_name: String,
@@ -208,6 +209,39 @@ struct IssuedRefreshToken {
     expires_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedAccessToken {
+    token_id: Uuid,
+    token_hash_hex: String,
+    client_id: String,
+    client_name: String,
+    scope: String,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedRefreshToken {
+    token_id: Uuid,
+    token_hash_hex: String,
+    client_id: String,
+    client_name: String,
+    scope: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedAuthState {
+    #[serde(default)]
+    manual_client_secret: String,
+    #[serde(default)]
+    clients: Vec<RegisteredClient>,
+    #[serde(default)]
+    access_tokens: Vec<PersistedAccessToken>,
+    #[serde(default)]
+    refresh_tokens: Vec<PersistedRefreshToken>,
+}
+
 #[derive(Debug)]
 struct StoreInner {
     bearer_token: String,
@@ -218,6 +252,8 @@ struct StoreInner {
     manual_client_id: String,
     /// Built-in static OAuth client secret for manual confidential connector UIs.
     manual_client_secret: String,
+    /// Optional on-disk path (`auth-state.json`) for persisting hashed OAuth grants across restarts.
+    state_path: Option<PathBuf>,
     clients: HashMap<String, RegisteredClient>,
     auth_codes: HashMap<String, AuthorizationCode>,
     access_tokens: Vec<IssuedAccessToken>,
@@ -231,9 +267,9 @@ pub struct AuthStore {
 }
 
 impl AuthStore {
-    /// Creates a new [`AuthStore`] initialized with the persistent `bearer_token`,
+    /// Creates an in-memory [`AuthStore`] initialized with `bearer_token`,
     /// a freshly generated local browser-consent `pairing_code`, and a built-in
-    /// manual OAuth client for UIs that ask for Client ID + Secret instead of DCR.
+    /// manual OAuth client.
     pub fn new(bearer_token: String) -> Self {
         let manual_client_secret = format!("lf_sec_{}", random_url_safe(24));
         Self {
@@ -243,11 +279,84 @@ impl AuthStore {
                 pairing_window_until: None,
                 manual_client_id: "localforge-client".to_owned(),
                 manual_client_secret,
+                state_path: None,
                 clients: HashMap::new(),
                 auth_codes: HashMap::new(),
                 access_tokens: Vec::new(),
                 refresh_tokens: Vec::new(),
             })),
+        }
+    }
+
+    /// Creates a disk-backed [`AuthStore`] that atomically persists registered
+    /// OAuth clients, `manual_client_secret`, and SHA-256-hashed token state to
+    /// `state_path` (`0o600` on Unix) so permanent tunnel sessions survive restarts.
+    pub fn with_state_path(bearer_token: String, state_path: PathBuf) -> Self {
+        let loaded = load_persisted_state(&state_path);
+        let now = Utc::now();
+
+        let manual_client_secret = loaded
+            .as_ref()
+            .map(|s| s.manual_client_secret.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("lf_sec_{}", random_url_safe(24)));
+
+        let mut clients = HashMap::new();
+        let mut access_tokens = Vec::new();
+        let mut refresh_tokens = Vec::new();
+
+        if let Some(state) = &loaded {
+            for c in state.clients.iter().take(MAX_REGISTERED_CLIENTS) {
+                clients.insert(c.client_id.clone(), c.clone());
+            }
+            for t in state.access_tokens.iter().take(MAX_TOTAL_ACCESS_TOKENS) {
+                if t.expires_at > now
+                    && let Some(hash) = decode_hash32(&t.token_hash_hex)
+                {
+                    access_tokens.push(IssuedAccessToken {
+                        token_id: t.token_id,
+                        token_hash: hash,
+                        client_id: t.client_id.clone(),
+                        client_name: t.client_name.clone(),
+                        scope: t.scope.clone(),
+                        created_at: t.created_at,
+                        expires_at: t.expires_at,
+                    });
+                }
+            }
+            for rt in state.refresh_tokens.iter().take(MAX_TOTAL_REFRESH_TOKENS) {
+                if rt.expires_at > now
+                    && let Some(hash) = decode_hash32(&rt.token_hash_hex)
+                {
+                    refresh_tokens.push(IssuedRefreshToken {
+                        token_id: rt.token_id,
+                        token_hash: hash,
+                        client_id: rt.client_id.clone(),
+                        client_name: rt.client_name.clone(),
+                        scope: rt.scope.clone(),
+                        expires_at: rt.expires_at,
+                    });
+                }
+            }
+        }
+
+        let inner = StoreInner {
+            bearer_token,
+            pairing_code: generate_pairing_code(),
+            pairing_window_until: None,
+            manual_client_id: "localforge-client".to_owned(),
+            manual_client_secret,
+            state_path: Some(state_path),
+            clients,
+            auth_codes: HashMap::new(),
+            access_tokens,
+            refresh_tokens,
+        };
+        if loaded.is_none() {
+            persist_state(&inner);
+        }
+        Self {
+            inner: Arc::new(RwLock::new(inner)),
         }
     }
 
@@ -469,6 +578,7 @@ impl AuthStore {
             ));
         }
         guard.clients.insert(client_id.clone(), record);
+        persist_state(&guard);
 
         Ok(ClientRegistrationResponse {
             client_id,
@@ -827,8 +937,12 @@ impl AuthStore {
             let before_refresh = guard.refresh_tokens.len();
             guard.access_tokens.retain(|t| t.token_id != token_id);
             guard.refresh_tokens.retain(|t| t.token_id != token_id);
-            guard.access_tokens.len() != before_access
-                || guard.refresh_tokens.len() != before_refresh
+            let changed = guard.access_tokens.len() != before_access
+                || guard.refresh_tokens.len() != before_refresh;
+            if changed {
+                persist_state(&guard);
+            }
+            changed
         })
     }
 
@@ -843,10 +957,14 @@ impl AuthStore {
             guard.access_tokens.retain(|t| t.client_id != client_id);
             guard.refresh_tokens.retain(|t| t.client_id != client_id);
             guard.auth_codes.retain(|_, c| c.client_id != client_id);
-            removed_client
+            let changed = removed_client
                 || guard.access_tokens.len() != before_access
                 || guard.refresh_tokens.len() != before_refresh
-                || guard.auth_codes.len() != before_codes
+                || guard.auth_codes.len() != before_codes;
+            if changed {
+                persist_state(&guard);
+            }
+            changed
         })
     }
 }
@@ -928,6 +1046,8 @@ fn issue_token_pair(
         scope: scope.clone(),
         expires_at: now + Duration::days(REFRESH_TOKEN_TTL_DAYS),
     });
+
+    persist_state(guard);
 
     TokenResponse {
         access_token,
@@ -1028,6 +1148,93 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 pub fn token_fingerprint(token: &str) -> String {
     let hash = sha256_bytes(token);
     hex::encode(&hash[..4])
+}
+
+fn decode_hash32(hex_str: &str) -> Option<[u8; 32]> {
+    let raw = hex::decode(hex_str.trim()).ok()?;
+    let arr: [u8; 32] = raw.try_into().ok()?;
+    Some(arr)
+}
+
+fn load_persisted_state(path: &Path) -> Option<PersistedAuthState> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn persist_state(inner: &StoreInner) {
+    use std::io::Write as _;
+
+    let Some(path) = &inner.state_path else {
+        return;
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+
+    let now = Utc::now();
+    let payload = PersistedAuthState {
+        manual_client_secret: inner.manual_client_secret.clone(),
+        clients: inner.clients.values().cloned().collect(),
+        access_tokens: inner
+            .access_tokens
+            .iter()
+            .filter(|t| t.expires_at > now)
+            .map(|t| PersistedAccessToken {
+                token_id: t.token_id,
+                token_hash_hex: hex::encode(t.token_hash),
+                client_id: t.client_id.clone(),
+                client_name: t.client_name.clone(),
+                scope: t.scope.clone(),
+                created_at: t.created_at,
+                expires_at: t.expires_at,
+            })
+            .collect(),
+        refresh_tokens: inner
+            .refresh_tokens
+            .iter()
+            .filter(|rt| rt.expires_at > now)
+            .map(|rt| PersistedRefreshToken {
+                token_id: rt.token_id,
+                token_hash_hex: hex::encode(rt.token_hash),
+                client_id: rt.client_id.clone(),
+                client_name: rt.client_name.clone(),
+                scope: rt.scope.clone(),
+                expires_at: rt.expires_at,
+            })
+            .collect(),
+    };
+
+    let Ok(serialized) = serde_json::to_vec_pretty(&payload) else {
+        return;
+    };
+
+    let file_name = path.file_name().map_or_else(
+        || "auth-state.json".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&serialized)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if write_res.is_err() || std::fs::rename(&tmp_path, path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
 }
 
 #[cfg(test)]
@@ -1179,5 +1386,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn oauth_state_survives_restart_with_hashed_tokens() {
+        let dir = tempfile::tempdir().ok();
+        assert!(dir.is_some());
+        let Some(dir) = dir else { return };
+        let state_path = dir.path().join("auth-state.json");
+        let bearer = generate_bearer_token();
+
+        let store1 = AuthStore::with_state_path(bearer.clone(), state_path.clone());
+        let (_, manual_sec1) = store1.manual_oauth_credentials();
+        let reg = store1.register_client(ClientRegistrationRequest {
+            client_name: Some("Gemini".to_owned()),
+            redirect_uris: vec!["https://gemini.google.com/cb".to_owned()],
+            grant_types: vec![],
+            response_types: vec![],
+            token_endpoint_auth_method: None,
+        });
+        assert!(reg.is_ok());
+        let Ok(reg) = reg else { return };
+
+        let verifier = "restart-persistence-pkce-verifier-string-with-high-entropy-999";
+        let challenge = pkce_s256(verifier);
+        let code = store1.approve_authorization(
+            &reg.client_id,
+            "https://gemini.google.com/cb",
+            &challenge,
+            "S256",
+            "mcp:tools",
+            &store1.pairing_code(),
+        );
+        assert!(code.is_ok());
+        let Ok(code) = code else { return };
+        let issued = store1.exchange_authorization_code(
+            &code,
+            &reg.client_id,
+            None,
+            "https://gemini.google.com/cb",
+            Some(verifier),
+        );
+        assert!(issued.is_ok());
+        let Ok(issued) = issued else { return };
+
+        // Confirm raw access/refresh tokens NEVER appear on disk (only SHA-256 hashes).
+        let raw_disk = std::fs::read_to_string(&state_path).unwrap_or_default();
+        assert!(!raw_disk.contains(&issued.access_token));
+        assert!(!raw_disk.contains(&issued.refresh_token));
+
+        // Simulate full application restart loading from auth-state.json.
+        let store2 = AuthStore::with_state_path(bearer, state_path);
+        let (_, manual_sec2) = store2.manual_oauth_credentials();
+        assert_eq!(manual_sec1, manual_sec2);
+        assert_eq!(store2.list_clients().len(), 1);
+        assert!(store2.verify_bearer(&issued.access_token).is_some());
+        assert!(
+            store2
+                .exchange_refresh_token(&issued.refresh_token, Some(&reg.client_id))
+                .is_ok()
+        );
     }
 }
