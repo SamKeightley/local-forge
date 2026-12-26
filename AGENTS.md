@@ -1,4 +1,4 @@
-# LocalForge
+# Skylatch
 
 > Zero-unsafe Rust MCP bridge connecting cloud AI agents (Gemini, Claude, ChatGPT) and local stdio agents to sandboxed local repositories, test runners, Git workflows, and GitHub CLI.
 
@@ -10,8 +10,8 @@
 | Task | Command |
 | :--- | :--- |
 | Install | `cargo fetch` |
-| Dev | `cargo run -p localforge-desktop` |
-| Single Test | `cargo test -p localforge-server --test mcp_http_flow <test_name> -- --nocapture` |
+| Dev | `cargo run -p skylatch-desktop` |
+| Single Test | `cargo test -p skylatch-server --test mcp_http_flow <test_name> -- --nocapture` |
 | Affected / Package Test | `cargo test -p <crate_name>` |
 | Full Test | `cargo test --workspace` |
 | Lint / Format | `cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo doc --workspace --no-deps` |
@@ -38,11 +38,11 @@
 
 | Pattern | Canonical Reference (Mirror This) |
 | :--- | :--- |
-| Sandboxed path & policy boundary | [`crates/localforge-core/src/sandbox.rs`](./crates/localforge-core/src/sandbox.rs) |
-| Constant-time OAuth 2.1 + PKCE store | [`crates/localforge-auth/src/store.rs`](./crates/localforge-auth/src/store.rs) |
-| Sandboxed non-shell subprocess execution | [`crates/localforge-tools/src/exec.rs`](./crates/localforge-tools/src/exec.rs) |
-| Streamable HTTP MCP + OAuth integration test | [`crates/localforge-server/tests/mcp_http_flow.rs`](./crates/localforge-server/tests/mcp_http_flow.rs) |
-| Playbook-aligned `egui` design tokens & components | [`crates/localforge-ui/src/components.rs`](./crates/localforge-ui/src/components.rs) |
+| Sandboxed path & policy boundary | [`crates/skylatch-core/src/sandbox.rs`](./crates/skylatch-core/src/sandbox.rs) |
+| Constant-time OAuth 2.1 + PKCE store | [`crates/skylatch-auth/src/store.rs`](./crates/skylatch-auth/src/store.rs) |
+| Sandboxed non-shell subprocess execution | [`crates/skylatch-tools/src/exec.rs`](./crates/skylatch-tools/src/exec.rs) |
+| Streamable HTTP MCP + OAuth integration test | [`crates/skylatch-server/tests/mcp_http_flow.rs`](./crates/skylatch-server/tests/mcp_http_flow.rs) |
+| Playbook-aligned `egui` design tokens & components | [`crates/skylatch-ui/src/components.rs`](./crates/skylatch-ui/src/components.rs) |
 
 - **Legacy Quarantine (Do Not Imitate):** None (greenfield Rust 2024 codebase). Do not bypass `WorkspaceSandbox`, never invoke `sh -c`/`cmd /C`, and follow [`docs/UI_UX_HCI_AGENT_GUIDE.md`](./docs/UI_UX_HCI_AGENT_GUIDE.md) for all UI changes.
 
@@ -50,7 +50,7 @@
 
 - **Strict Workspace Lints:** `#![forbid(unsafe_code)]`, `missing_docs = "deny"`, `clippy::all = "deny"`, `pedantic/nursery = "warn"` (`-D warnings` in CI), `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`.
 - **MSRV 1.88 & Rust 1.100+ Lints:** Avoid post-1.88 std APIs (e.g., `floor_char_boundary`); suffix `f32` literals explicitly in `Stroke::new(1.0_f32, ...)`.
-- **Windows Desktop Binary Lock:** Stop any running `localforge-desktop.exe` before rebuilding `-p localforge-desktop`.
+- **Windows Desktop Binary Lock:** Stop any running `skylatch-desktop.exe` before rebuilding `-p skylatch-desktop`.
 - **Localhost-Only Control Plane:** Dashboard (`127.0.0.1:7879`) must NEVER be exposed through the public HTTPS tunnel; only the MCP+OAuth router (`:7878`) is tunneled.
 - **egui Painter Hit-Testing & Radii:** Custom clickable rows (`nav_item`, `command_row`, `audit_row`) must paint text directly via `ui.painter()` (child `Label` widgets steal pointer clicks), and rounded gradients must use true tessellated rounded-rect meshes.
 

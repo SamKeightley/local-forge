@@ -1,0 +1,27 @@
+[package]
+name = "skylatch-desktop"
+description = "Native egui desktop application and automatic background MCP bridge for Skylatch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "skylatch-desktop"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+skylatch-core.workspace = true
+skylatch-server.workspace = true
+skylatch-ui.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true

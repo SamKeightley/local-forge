@@ -4,23 +4,23 @@
   "importRules": [
     {
       "name": "core-no-ui-or-http-imports",
-      "fromGlob": "crates/localforge-core/src/**/*.rs",
-      "forbidImportPattern": "\\buse\\s+(axum|egui|eframe|ratatui|reqwest|localforge_server|localforge_ui|localforge_desktop|localforge_tui)\\b"
+      "fromGlob": "crates/skylatch-core/src/**/*.rs",
+      "forbidImportPattern": "\\buse\\s+(axum|egui|eframe|ratatui|reqwest|skylatch_server|skylatch_ui|skylatch_desktop|skylatch_tui)\\b"
     },
     {
       "name": "mcp-no-ui-or-axum-imports",
-      "fromGlob": "crates/localforge-mcp/src/**/*.rs",
-      "forbidImportPattern": "\\buse\\s+(axum|egui|eframe|ratatui|localforge_ui|localforge_desktop|localforge_tui)\\b"
+      "fromGlob": "crates/skylatch-mcp/src/**/*.rs",
+      "forbidImportPattern": "\\buse\\s+(axum|egui|eframe|ratatui|skylatch_ui|skylatch_desktop|skylatch_tui)\\b"
     },
     {
       "name": "auth-no-ui-or-tools-imports",
-      "fromGlob": "crates/localforge-auth/src/**/*.rs",
-      "forbidImportPattern": "\\buse\\s+(egui|eframe|ratatui|localforge_tools|localforge_desktop|localforge_tui)\\b"
+      "fromGlob": "crates/skylatch-auth/src/**/*.rs",
+      "forbidImportPattern": "\\buse\\s+(egui|eframe|ratatui|skylatch_tools|skylatch_desktop|skylatch_tui)\\b"
     },
     {
       "name": "ui-no-server-or-tokio-imports",
-      "fromGlob": "crates/localforge-ui/src/**/*.rs",
-      "forbidImportPattern": "\\buse\\s+(axum|tokio|reqwest|localforge_server|localforge_tools)\\b"
+      "fromGlob": "crates/skylatch-ui/src/**/*.rs",
+      "forbidImportPattern": "\\buse\\s+(axum|tokio|reqwest|skylatch_server|skylatch_tools)\\b"
     }
   ],
   "bannedPatterns": [
@@ -31,7 +31,7 @@
     },
     {
       "name": "forbid-shell-invocation",
-      "glob": "crates/localforge-tools/src/**/*.rs",
+      "glob": "crates/skylatch-tools/src/**/*.rs",
       "pattern": "Command::new\\(\"(?:sh|bash|cmd|cmd\\.exe|powershell)\"\\)"
     }
   ],

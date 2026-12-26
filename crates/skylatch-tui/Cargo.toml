@@ -1,0 +1,24 @@
+[package]
+name = "skylatch-tui"
+description = "60-FPS idiomatic Rust terminal UI (TUI) and background MCP bridge for Skylatch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "skylatch-tui"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossterm.workspace = true
+skylatch-core.workspace = true
+skylatch-server.workspace = true
+ratatui.workspace = true
+tokio.workspace = true
