@@ -1,0 +1,30 @@
+[package]
+name = "skylatch-cli"
+description = "User-friendly CLI binary (`skylatch`) connecting cloud AI agents to local repositories over MCP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "skylatch"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+skylatch-auth.workspace = true
+skylatch-core.workspace = true
+skylatch-mcp.workspace = true
+skylatch-server.workspace = true
+skylatch-tools.workspace = true
+skylatch-tui.workspace = true
+skylatch-tunnel.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

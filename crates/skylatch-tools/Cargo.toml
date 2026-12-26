@@ -1,0 +1,26 @@
+[package]
+name = "skylatch-tools"
+description = "High-capability sandboxed MCP tools, resources, and prompts for local code development, testing, Git, and GitHub."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ignore.workspace = true
+skylatch-core.workspace = true
+skylatch-mcp.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
