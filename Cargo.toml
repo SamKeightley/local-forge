@@ -1,16 +1,16 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/localforge-core",
-    "crates/localforge-mcp",
-    "crates/localforge-auth",
-    "crates/localforge-tools",
-    "crates/localforge-tunnel",
-    "crates/localforge-server",
-    "crates/localforge-ui",
-    "crates/localforge-desktop",
-    "crates/localforge-tui",
-    "crates/localforge-cli",
+    "crates/skylatch-core",
+    "crates/skylatch-mcp",
+    "crates/skylatch-auth",
+    "crates/skylatch-tools",
+    "crates/skylatch-tunnel",
+    "crates/skylatch-server",
+    "crates/skylatch-ui",
+    "crates/skylatch-desktop",
+    "crates/skylatch-tui",
+    "crates/skylatch-cli",
 ]
 
 [workspace.package]
@@ -18,7 +18,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/SamKeightley/local-forge"
+repository = "https://github.com/SamKeightley/skylatch"
 keywords = ["mcp", "ai", "agent", "git", "github"]
 categories = ["command-line-utilities", "development-tools", "web-programming"]
 
@@ -43,14 +43,14 @@ must_use_candidate = "allow"
 significant_drop_tightening = "allow"
 
 [workspace.dependencies]
-localforge-core = { path = "crates/localforge-core" }
-localforge-mcp = { path = "crates/localforge-mcp" }
-localforge-auth = { path = "crates/localforge-auth" }
-localforge-tools = { path = "crates/localforge-tools" }
-localforge-tunnel = { path = "crates/localforge-tunnel" }
-localforge-server = { path = "crates/localforge-server" }
-localforge-ui = { path = "crates/localforge-ui" }
-localforge-tui = { path = "crates/localforge-tui" }
+skylatch-core = { path = "crates/skylatch-core" }
+skylatch-mcp = { path = "crates/skylatch-mcp" }
+skylatch-auth = { path = "crates/skylatch-auth" }
+skylatch-tools = { path = "crates/skylatch-tools" }
+skylatch-tunnel = { path = "crates/skylatch-tunnel" }
+skylatch-server = { path = "crates/skylatch-server" }
+skylatch-ui = { path = "crates/skylatch-ui" }
+skylatch-tui = { path = "crates/skylatch-tui" }
 
 axum = "0.8"
 base64 = "0.22"

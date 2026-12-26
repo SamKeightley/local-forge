@@ -1,0 +1,16 @@
+[package]
+name = "skylatch-ui"
+description = "Shared egui design system (Obsidian Slate dark & Alabaster Mist light palettes, tokens, cards, chips, and controls) for Skylatch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+egui.workspace = true

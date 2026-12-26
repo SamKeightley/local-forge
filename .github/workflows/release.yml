@@ -60,11 +60,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          STAGE="localforge-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          STAGE="skylatch-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/${STAGE}"
-          cp "target/${{ matrix.target }}/release/localforge" "dist/${STAGE}/"
-          cp "target/${{ matrix.target }}/release/localforge-desktop" "dist/${STAGE}/"
-          cp "target/${{ matrix.target }}/release/localforge-tui" "dist/${STAGE}/"
+          cp "target/${{ matrix.target }}/release/skylatch" "dist/${STAGE}/"
+          cp "target/${{ matrix.target }}/release/skylatch-desktop" "dist/${STAGE}/"
+          cp "target/${{ matrix.target }}/release/skylatch-tui" "dist/${STAGE}/"
           cp README.md "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           if command -v sha256sum >/dev/null 2>&1; then
@@ -79,11 +79,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $Stage = "localforge-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $Stage = "skylatch-$env:GITHUB_REF_NAME-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$Stage" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/localforge.exe" "dist/$Stage/"
-          Copy-Item "target/${{ matrix.target }}/release/localforge-desktop.exe" "dist/$Stage/"
-          Copy-Item "target/${{ matrix.target }}/release/localforge-tui.exe" "dist/$Stage/"
+          Copy-Item "target/${{ matrix.target }}/release/skylatch.exe" "dist/$Stage/"
+          Copy-Item "target/${{ matrix.target }}/release/skylatch-desktop.exe" "dist/$Stage/"
+          Copy-Item "target/${{ matrix.target }}/release/skylatch-tui.exe" "dist/$Stage/"
           Copy-Item "README.md" "dist/$Stage/"
           Compress-Archive -Path "dist/$Stage" -DestinationPath "dist/$Stage.zip" -Force
           $Hash = (Get-FileHash "dist/$Stage.zip" -Algorithm SHA256).Hash.ToLowerInvariant()

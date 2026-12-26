@@ -1,8 +1,7 @@
 /target
-Cargo.lock
 .DS_Store
 *.swp
 *.swo
 .env
-.localforge/
+.skylatch/
 .agents/handoff.md
