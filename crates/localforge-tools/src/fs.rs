@@ -18,7 +18,40 @@ use similar::TextDiff;
 use crate::testing::detect_ecosystems;
 
 /// Maximum bytes read from a single file into memory (4 MiB).
-const MAX_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum file size permitted for read/edit/resource operations (4 MiB).
+pub(crate) const MAX_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum number of atomic edits permitted in a single `multi_edit` call.
+const MAX_MULTI_EDITS: usize = 100;
+
+/// Maximum resulting byte length permitted for `edit_file` / `multi_edit` (4 MiB).
+const MAX_EDIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads a regular UTF-8 text file after enforcing `max_bytes` and binary checks.
+pub(crate) async fn read_bounded_utf8_file(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<String, String> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|err| format!("cannot stat file: {err}"))?;
+    if !meta.is_file() {
+        return Err("requested path is not a regular file".to_owned());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "file size ({} bytes) exceeds 4 MiB safety limit",
+            meta.len()
+        ));
+    }
+    let raw = tokio::fs::read(path)
+        .await
+        .map_err(|err| format!("failed to read file: {err}"))?;
+    if raw.iter().take(8192).any(|b| *b == 0) {
+        return Err("refusing to read binary file".to_owned());
+    }
+    String::from_utf8(raw).map_err(|_| "file is not valid UTF-8".to_owned())
+}
 /// Maximum file size scanned during `search_code` (1 MiB).
 const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -289,52 +322,37 @@ impl ToolHandler for ReadFileTool {
                 Err(err) => return CallToolResult::error(err.to_string()),
             };
 
-            let meta = match tokio::fs::metadata(resolved.absolute()).await {
-                Ok(m) => m,
-                Err(err) => return CallToolResult::error(format!("cannot stat file: {err}")),
-            };
-            if !meta.is_file() {
-                return CallToolResult::error("requested path is not a regular file");
-            }
-            if meta.len() > MAX_READ_FILE_BYTES {
-                return CallToolResult::error(format!(
-                    "file size ({} bytes) exceeds 4 MiB safety limit",
-                    meta.len()
-                ));
-            }
-
-            let raw = match tokio::fs::read(resolved.absolute()).await {
-                Ok(bytes) => bytes,
-                Err(err) => return CallToolResult::error(format!("failed to read file: {err}")),
-            };
-
-            if raw.iter().take(8192).any(|b| *b == 0) {
-                return CallToolResult::error("refusing to read binary file");
-            }
-
-            let Ok(text) = String::from_utf8(raw) else {
-                return CallToolResult::error("file is not valid UTF-8");
+            let text = match read_bounded_utf8_file(resolved.absolute(), MAX_READ_FILE_BYTES).await
+            {
+                Ok(s) => s,
+                Err(msg) => return CallToolResult::error(msg),
             };
 
             let lines: Vec<&str> = text.lines().collect();
             let total_lines = lines.len();
-            let start = parsed.start_line.unwrap_or(1).max(1);
-            let end = parsed
-                .end_line
-                .unwrap_or_else(|| (start + 499).min(total_lines.max(1)))
-                .min(total_lines);
-
             if total_lines == 0 {
                 return CallToolResult::text(format!(
                     "File: {} (empty file)\n",
                     resolved.display_relative()
                 ));
             }
+
+            let start = parsed.start_line.unwrap_or(1).max(1);
             if start > total_lines {
                 return CallToolResult::error(format!(
                     "start_line {start} exceeds total lines ({total_lines})"
                 ));
             }
+
+            let requested_end = parsed
+                .end_line
+                .unwrap_or_else(|| start.saturating_add(499).min(total_lines));
+            if requested_end < start {
+                return CallToolResult::error(format!(
+                    "end_line ({requested_end}) must be greater than or equal to start_line ({start})"
+                ));
+            }
+            let end = requested_end.min(total_lines);
 
             let mut out = format!(
                 "File: {} (lines {start}..={end} of {total_lines})\n",
@@ -561,7 +579,7 @@ impl ToolHandler for WriteFileTool {
                 Err(err) => return CallToolResult::error(err.to_string()),
             };
 
-            let previous = tokio::fs::read_to_string(target.absolute())
+            let previous = read_bounded_utf8_file(target.absolute(), MAX_READ_FILE_BYTES)
                 .await
                 .unwrap_or_default();
 
@@ -650,10 +668,11 @@ impl ToolHandler for EditFileTool {
                 Err(err) => return CallToolResult::error(err.to_string()),
             };
 
-            let original = match tokio::fs::read_to_string(target.absolute()).await {
-                Ok(s) => s,
-                Err(err) => return CallToolResult::error(format!("failed to read file: {err}")),
-            };
+            let original =
+                match read_bounded_utf8_file(target.absolute(), MAX_READ_FILE_BYTES).await {
+                    Ok(s) => s,
+                    Err(msg) => return CallToolResult::error(msg),
+                };
 
             let count = original.matches(&parsed.old_text).count();
             if count == 0 {
@@ -667,6 +686,17 @@ impl ToolHandler for EditFileTool {
                     "old_text matched {count} times in '{}'; include more surrounding context or set replace_all=true",
                     target.display_relative()
                 ));
+            }
+
+            let effective_reps = if parsed.replace_all { count } else { 1 };
+            let projected_len = projected_replaced_len(
+                original.len(),
+                parsed.old_text.len(),
+                parsed.new_text.len(),
+                effective_reps,
+            );
+            if projected_len > MAX_EDIT_OUTPUT_BYTES {
+                return CallToolResult::error("edited file would exceed 4 MiB safety limit");
             }
 
             let updated = if parsed.replace_all {
@@ -756,6 +786,11 @@ impl ToolHandler for MultiEditTool {
             if parsed.edits.is_empty() {
                 return CallToolResult::error("edits array must contain at least one edit");
             }
+            if parsed.edits.len() > MAX_MULTI_EDITS {
+                return CallToolResult::error(format!(
+                    "edits array exceeds maximum of {MAX_MULTI_EDITS} edits per call"
+                ));
+            }
 
             let (_repo, sandbox) = match self
                 .registry
@@ -770,10 +805,11 @@ impl ToolHandler for MultiEditTool {
                 Err(err) => return CallToolResult::error(err.to_string()),
             };
 
-            let original = match tokio::fs::read_to_string(target.absolute()).await {
-                Ok(s) => s,
-                Err(err) => return CallToolResult::error(format!("failed to read file: {err}")),
-            };
+            let original =
+                match read_bounded_utf8_file(target.absolute(), MAX_READ_FILE_BYTES).await {
+                    Ok(s) => s,
+                    Err(msg) => return CallToolResult::error(msg),
+                };
 
             let mut working = original.clone();
             let mut total_replacements = 0_usize;
@@ -794,6 +830,18 @@ impl ToolHandler for MultiEditTool {
                 if count > 1 && !edit.replace_all {
                     return CallToolResult::error(format!(
                         "edit[{idx}] failed: old_text matched {count} times; provide more context or set replace_all=true (file unchanged)"
+                    ));
+                }
+                let effective_reps = if edit.replace_all { count } else { 1 };
+                let projected = projected_replaced_len(
+                    working.len(),
+                    edit.old_text.len(),
+                    edit.new_text.len(),
+                    effective_reps,
+                );
+                if projected > MAX_EDIT_OUTPUT_BYTES {
+                    return CallToolResult::error(format!(
+                        "edit[{idx}] failed: resulting file would exceed 4 MiB safety limit (file unchanged)"
                     ));
                 }
                 working = if edit.replace_all {
@@ -920,4 +968,30 @@ fn is_protected_env_name(path: &Path) -> bool {
     let is_example =
         lower.ends_with(".example") || lower.ends_with(".sample") || lower.ends_with(".template");
     (lower == ".env" || lower.starts_with(".env.")) && !is_example
+}
+
+const fn projected_replaced_len(
+    current_len: usize,
+    old_len: usize,
+    new_len: usize,
+    replacements: usize,
+) -> usize {
+    if new_len >= old_len {
+        let growth = (new_len - old_len).saturating_mul(replacements);
+        current_len.saturating_add(growth)
+    } else {
+        let shrink = (old_len - new_len).saturating_mul(replacements);
+        current_len.saturating_sub(shrink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_replaced_len_detects_exponential_growth() {
+        assert!(projected_replaced_len(1024, 1, 1000, 5000) > MAX_EDIT_OUTPUT_BYTES);
+        assert_eq!(projected_replaced_len(100, 10, 5, 2), 90);
+    }
 }

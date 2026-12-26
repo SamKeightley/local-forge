@@ -1,4 +1,4 @@
-//! Smoked Gunmetal `ratatui` rendering views for `LocalForge TUI`.
+//! Obsidian Slate `ratatui` rendering views for `LocalForge TUI`.
 
 use localforge_core::{AuditOutcome, PermissionTier};
 use localforge_server::{BridgePhase, BridgeSnapshot};
@@ -6,18 +6,18 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
 
 use crate::{TuiState, TuiTab};
 
-// Smoked Gunmetal color tokens matching `localforge-ui`
-const BG: Color = Color::Rgb(0x0c, 0x0e, 0x11);
-const SURFACE: Color = Color::Rgb(0x13, 0x16, 0x1b);
-const SURFACE_RAISED: Color = Color::Rgb(0x1b, 0x1f, 0x26);
-const BORDER: Color = Color::Rgb(0x26, 0x2b, 0x33);
-const PRIMARY: Color = Color::Rgb(0x4a, 0xa8, 0xde);
-const TEXT: Color = Color::Rgb(0xed, 0xf0, 0xf5);
-const MUTED: Color = Color::Rgb(0x9d, 0xa5, 0xb4);
+// Obsidian Slate color tokens matching `localforge-ui`
+const BG: Color = Color::Rgb(0x0d, 0x10, 0x15);
+const SURFACE: Color = Color::Rgb(0x14, 0x18, 0x1f);
+const SURFACE_RAISED: Color = Color::Rgb(0x1c, 0x22, 0x2c);
+const BORDER: Color = Color::Rgb(0x24, 0x2a, 0x35);
+const PRIMARY: Color = Color::Rgb(0x4c, 0xae, 0xe3);
+const TEXT: Color = Color::Rgb(0xee, 0xf1, 0xf6);
+const MUTED: Color = Color::Rgb(0x9a, 0xa4, 0xb4);
 const SUCCESS: Color = Color::Rgb(0x34, 0xd3, 0x99);
 const WARNING: Color = Color::Rgb(0xfb, 0xbf, 0x24);
 const DANGER: Color = Color::Rgb(0xf8, 0x71, 0x71);
@@ -270,7 +270,8 @@ fn draw_approvals(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &Br
             .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
     )
     .block(panel("Pending Agent Approvals  ([a] Approve · [d] Deny)"));
-    frame.render_widget(table, area);
+    let mut table_state = TableState::default().with_selected(Some(state.selected));
+    frame.render_stateful_widget(table, area, &mut table_state);
 }
 
 fn draw_repos(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &BridgeSnapshot) {
@@ -347,7 +348,8 @@ fn draw_repos(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &Bridge
     .block(panel(
         "Repositories  ([Space] Enable · [p] Tier · [g] Approve Writes · [e] .env Guard)",
     ));
-    frame.render_widget(table, area);
+    let mut table_state = TableState::default().with_selected(Some(state.selected));
+    frame.render_stateful_widget(table, area, &mut table_state);
 }
 
 fn draw_activity(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &BridgeSnapshot) {
@@ -418,7 +420,8 @@ fn draw_activity(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &Bri
             .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
     )
     .block(panel(&title));
-    frame.render_widget(table, area);
+    let mut table_state = TableState::default().with_selected(Some(state.selected));
+    frame.render_stateful_widget(table, area, &mut table_state);
 }
 
 fn draw_clients(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &BridgeSnapshot) {
@@ -495,7 +498,8 @@ fn draw_clients(frame: &mut Frame<'_>, area: Rect, state: &TuiState, snap: &Brid
             .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
     )
     .block(panel("Connected Clients & Sessions  ([x] Revoke / End)"));
-    frame.render_widget(table, area);
+    let mut table_state = TableState::default().with_selected(Some(state.selected));
+    frame.render_stateful_widget(table, area, &mut table_state);
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {

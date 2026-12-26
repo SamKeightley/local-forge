@@ -1,6 +1,6 @@
 # LocalForge
 
-**LocalForge** is a fast, zero-`unsafe` Rust MCP (Model Context Protocol) bridge that connects **cloud-based AI agents** (Claude, ChatGPT, and any Streamable HTTP MCP client) — as well as local `stdio` agents — directly to your **local repositories, test runners, Git workflows, and GitHub CLI** with minimal setup and strong local-first security.
+**LocalForge** is a fast, zero-`unsafe` Rust MCP (Model Context Protocol) bridge that connects **cloud-based AI agents** (Gemini, Claude, ChatGPT, and any Streamable HTTP MCP client) — as well as local `stdio` agents — directly to your **local repositories, test runners, Git workflows, and GitHub CLI** with minimal setup and strong local-first security.
 
 ## Why LocalForge?
 
@@ -89,13 +89,13 @@ localforge stdio
 | `localforge-core` | TOML config, workspace registry, canonical path sandboxing, permission tiers, live audit log |
 | `localforge-mcp` | JSON-RPC 2.0 MCP protocol engine, session tracking, and `stdio` transport |
 | `localforge-auth` | OAuth 2.1 (PKCE `S256`, RFC 7591 DCR, RFC 9728/8414 metadata), pairing codes, Bearer tokens |
-| `localforge-tools` | 25 sandboxed MCP tools, resources, prompts, and non-shell subprocess runner |
+| `localforge-tools` | 29 sandboxed MCP tools, resources, prompts, and non-shell subprocess runner |
 | `localforge-tunnel` | Pluggable tunnel backends (Cloudflare Quick, Cloudflare Named, Tailscale Funnel, Direct) |
 | `localforge-server` | Axum Streamable HTTP MCP + OAuth server, Web Dashboard SPA, and shared `BridgeController` |
-| `localforge-ui` | Shared `egui` design system (Smoked Gunmetal dark & Mist Pewter light palettes, cards, chips, hero banner) |
+| `localforge-ui` | Shared `egui` design system (Obsidian Slate dark & Alabaster Mist light palettes, cards, chips, hero banner) |
 | `localforge-desktop` | Native `egui` desktop application with automatic background MCP bridge and OS folder picker |
 | `localforge-tui` | 60-FPS Rust Terminal UI (`ratatui` + `crossterm`) with embedded bridge and live keyboard controls |
-| `localforge-cli` | Ergonomic `localforge` CLI binary (`init`, `add`, `up`, `tui`, `stdio`, `token`, `doctor`) |
+| `localforge-cli` | Ergonomic `localforge` CLI binary (`init`, `add`, `remove`, `repos`, `up`, `tui`, `stdio`, `token`, `doctor`) |
 
 ## Development Quality Checks
 

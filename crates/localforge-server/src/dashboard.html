@@ -308,10 +308,12 @@
       }
     }
 
+    const CSRF_HEADER = { 'X-LocalForge-Dashboard': '1' };
+
     async function resolveApproval(id, decision) {
       const res = await fetch('/api/approvals/' + encodeURIComponent(id), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...CSRF_HEADER },
         body: JSON.stringify({ decision }),
       });
       if (res.ok) {
@@ -424,8 +426,30 @@
         btn.className = 'btn danger';
         btn.textContent = 'Revoke';
         btn.addEventListener('click', async () => {
-          await fetch('/api/oauth/clients/' + encodeURIComponent(c.client_id), { method: 'DELETE' });
+          await fetch('/api/oauth/clients/' + encodeURIComponent(c.client_id), { method: 'DELETE', headers: CSRF_HEADER });
           toast('Revoked ' + c.client_name);
+          loadOverview();
+        });
+        row.append(left, btn);
+        box.appendChild(row);
+      }
+
+      for (const t of (state.oauth_tokens || [])) {
+        const row = document.createElement('div');
+        row.className = 'field';
+        const left = document.createElement('div');
+        const title = document.createElement('div');
+        title.textContent = 'Token: ' + t.client_name + ' (' + t.scope + ')';
+        const sub = document.createElement('div');
+        sub.className = 'mono muted';
+        sub.textContent = t.token_id.slice(0, 8) + ' · expires ' + new Date(t.expires_at).toLocaleString();
+        left.append(title, sub);
+        const btn = document.createElement('button');
+        btn.className = 'btn danger';
+        btn.textContent = 'Revoke Token';
+        btn.addEventListener('click', async () => {
+          await fetch('/api/oauth/tokens/' + encodeURIComponent(t.token_id), { method: 'DELETE', headers: CSRF_HEADER });
+          toast('Revoked token');
           loadOverview();
         });
         row.append(left, btn);
@@ -446,7 +470,7 @@
         btn.className = 'btn';
         btn.textContent = 'End';
         btn.addEventListener('click', async () => {
-          await fetch('/api/sessions/' + encodeURIComponent(s.id), { method: 'DELETE' });
+          await fetch('/api/sessions/' + encodeURIComponent(s.id), { method: 'DELETE', headers: CSRF_HEADER });
           toast('Ended session');
           loadOverview();
         });
@@ -507,7 +531,7 @@
     async function updateRepo(name, patch) {
       const res = await fetch('/api/repos/' + encodeURIComponent(name), {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...CSRF_HEADER },
         body: JSON.stringify(patch),
       });
       if (res.ok) {
@@ -520,7 +544,7 @@
     }
 
     async function removeRepo(name) {
-      const res = await fetch('/api/repos/' + encodeURIComponent(name), { method: 'DELETE' });
+      const res = await fetch('/api/repos/' + encodeURIComponent(name), { method: 'DELETE', headers: CSRF_HEADER });
       if (res.ok) {
         toast('Removed ' + name);
         loadOverview();
@@ -536,7 +560,7 @@
       };
       const res = await fetch('/api/repos', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...CSRF_HEADER },
         body: JSON.stringify(body),
       });
       if (res.ok) {
@@ -559,11 +583,11 @@
       render();
     };
     document.getElementById('rotate-token').onclick = async () => {
-      const res = await fetch('/api/auth/rotate-token', { method: 'POST' });
+      const res = await fetch('/api/auth/rotate-token', { method: 'POST', headers: CSRF_HEADER });
       if (res.ok) { toast('Bearer token rotated'); loadOverview(); }
     };
     document.getElementById('rotate-pairing').onclick = async () => {
-      const res = await fetch('/api/auth/rotate-pairing', { method: 'POST' });
+      const res = await fetch('/api/auth/rotate-pairing', { method: 'POST', headers: CSRF_HEADER });
       if (res.ok) { toast('Pairing code rotated'); loadOverview(); }
     };
     document.getElementById('refresh-btn').onclick = loadOverview;

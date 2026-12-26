@@ -95,7 +95,6 @@ pub fn card<R>(ui: &mut Ui, palette: Palette, add_contents: impl FnOnce(&mut Ui)
 /// Renders a silky-smooth rounded brand-gradient hero card (`BRAND_TEAL` -> `BRAND_BLUE`)
 /// tessellated as a true rounded-rectangle GPU triangle fan with zero corner artifacts.
 pub fn hero_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let mut inner_out = None;
     let margin = 24_i8;
     let frame_resp = Frame::NONE
         .corner_radius(CornerRadius::same(radius::SHEET))
@@ -105,23 +104,14 @@ pub fn hero_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
             let layer_idx = ui.painter().add(egui::Shape::Noop);
             ui.visuals_mut().override_text_color = Some(ON_GRADIENT);
             let val = add_contents(ui);
-            inner_out = Some(val);
-            layer_idx
+            (val, layer_idx)
         });
 
     let full_rect = frame_resp.response.rect;
+    let (val, layer_idx) = frame_resp.inner;
     let shapes = build_rounded_gradient_shapes(full_rect, radius::SHEET);
-    ui.painter().set(frame_resp.inner, egui::Shape::Vec(shapes));
-
-    // Safe because Frame::show always executes its closure exactly once.
-    inner_out.unwrap_or_else(|| unreachable_placeholder())
-}
-
-#[allow(clippy::panic)]
-fn unreachable_placeholder<R>() -> R {
-    loop {
-        std::hint::spin_loop();
-    }
+    ui.painter().set(layer_idx, egui::Shape::Vec(shapes));
+    val
 }
 
 #[allow(clippy::suboptimal_flops)]
@@ -272,7 +262,9 @@ pub fn command_trigger_pill(ui: &mut Ui, palette: Palette, width: f32) -> Respon
     } else {
         palette.surface_sunken
     };
-    let border = if resp.hovered() {
+    let border = if resp.has_focus() {
+        palette.primary
+    } else if resp.hovered() {
         palette.border_strong
     } else {
         palette.border
@@ -398,7 +390,7 @@ pub fn toggle_switch(ui: &mut Ui, palette: Palette, on: &mut bool) -> Response {
     } else {
         palette.surface_sunken
     };
-    let border = if *on {
+    let border = if response.has_focus() || *on {
         palette.primary
     } else if response.hovered() {
         palette.primary.gamma_multiply(0.75)
@@ -549,6 +541,14 @@ pub fn nav_item(
 
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(radius::CONTROL), bg);
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(radius::CONTROL),
+            Stroke::new(1.5_f32, palette.primary),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     if selected {
         let rail = Rect::from_min_size(
@@ -621,7 +621,7 @@ pub fn nav_item(
 
 /// Full-surface clickable list item row for Master-Detail views and Command Palettes
 /// painted directly via [`egui::Painter`] so text never intercepts clicks.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn command_row(
     ui: &mut Ui,
     palette: Palette,
@@ -651,6 +651,14 @@ pub fn command_row(
 
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(radius::CONTROL), bg);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(radius::CONTROL),
+            Stroke::new(1.5_f32, palette.primary),
+            egui::StrokeKind::Inside,
+        );
+    }
     if selected {
         let rail = Rect::from_min_size(
             pos2(rect.left() + 2.0, rect.top() + 9.0),
@@ -666,12 +674,22 @@ pub fn command_row(
         icon_fg,
     );
 
+    let right_reserve = if shortcut.is_some() { 52.0 } else { 12.0 };
+    let text_clip = Rect::from_min_max(
+        pos2(rect.left() + 40.0, rect.top()),
+        pos2(
+            (rect.right() - right_reserve).max(rect.left() + 44.0),
+            rect.bottom(),
+        ),
+    );
+    let clipped = painter.with_clip_rect(text_clip);
+
     let title_y = if subtitle.is_empty() {
         rect.center().y
     } else {
         rect.center().y - 7.5
     };
-    painter.text(
+    clipped.text(
         pos2(rect.left() + 42.0, title_y),
         egui::Align2::LEFT_CENTER,
         title,
@@ -680,7 +698,7 @@ pub fn command_row(
     );
 
     if !subtitle.is_empty() {
-        painter.text(
+        clipped.text(
             pos2(rect.left() + 42.0, rect.center().y + 8.5),
             egui::Align2::LEFT_CENTER,
             subtitle,
@@ -829,13 +847,16 @@ pub fn copy_well_with_actions(
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let narrow = ui.available_width() < 460.0;
+            let narrow = ui.available_width() < 520.0;
             if narrow {
                 ui.vertical(|ui| {
-                    ui.label(
-                        TextRole::Caption
-                            .text(label.to_ascii_uppercase())
-                            .color(palette.text_faint),
+                    ui.add(
+                        egui::Label::new(
+                            TextRole::Caption
+                                .text(label.to_ascii_uppercase())
+                                .color(palette.text_faint),
+                        )
+                        .wrap(),
                     );
                     ui.add_space(3.0);
                     ui.add(
@@ -853,11 +874,16 @@ pub fn copy_well_with_actions(
                 });
             } else {
                 ui.horizontal(|ui| {
+                    let left_max = (ui.available_width() - 210.0).max(160.0);
                     ui.vertical(|ui| {
-                        ui.label(
-                            TextRole::Caption
-                                .text(label.to_ascii_uppercase())
-                                .color(palette.text_faint),
+                        ui.set_max_width(left_max);
+                        ui.add(
+                            egui::Label::new(
+                                TextRole::Caption
+                                    .text(label.to_ascii_uppercase())
+                                    .color(palette.text_faint),
+                            )
+                            .wrap(),
                         );
                         ui.add_space(3.0);
                         ui.add(
@@ -868,11 +894,13 @@ pub fn copy_well_with_actions(
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        extra_actions(ui);
-                        if secondary_button(ui, palette, "Copy").clicked() {
-                            ui.ctx().copy_text(copy_value.to_owned());
-                            copied = true;
-                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            if secondary_button(ui, palette, "Copy").clicked() {
+                                ui.ctx().copy_text(copy_value.to_owned());
+                                copied = true;
+                            }
+                            extra_actions(ui);
+                        });
                     });
                 });
             }

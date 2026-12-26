@@ -181,6 +181,12 @@ impl ToolHandler for GitDiffTool {
                 Ok(v) => v,
                 Err(err) => return CallToolResult::error(format!("invalid arguments: {err}")),
             };
+            let (repo_cfg, sandbox) =
+                match self.registry.authorize(&parsed.repo, Capability::GitRead) {
+                    Ok(v) => v,
+                    Err(err) => return CallToolResult::error(err.to_string()),
+                };
+
             let mut git_args = vec!["diff".to_owned()];
             if parsed.staged {
                 git_args.push("--staged".to_owned());
@@ -196,8 +202,15 @@ impl ToolHandler for GitDiffTool {
             if let Some(path) = parsed.path
                 && !path.trim().is_empty()
             {
+                if let Err(err) = sandbox.validate_relative_path(&path) {
+                    return CallToolResult::error(err.to_string());
+                }
                 git_args.push("--".to_owned());
                 git_args.push(path);
+            } else if repo_cfg.protect_env_files {
+                git_args.push("--".to_owned());
+                git_args.push(".".to_owned());
+                push_env_exclusions(&mut git_args);
             }
 
             match run_git(&self.registry, &parsed.repo, Capability::GitRead, &git_args).await {
@@ -445,12 +458,30 @@ impl ToolHandler for GitStageTool {
                 Ok(v) => v,
                 Err(err) => return CallToolResult::error(format!("invalid arguments: {err}")),
             };
+            let (repo_cfg, sandbox) = match self
+                .registry
+                .authorize(&parsed.repo, Capability::GitWriteLocal)
+            {
+                Ok(v) => v,
+                Err(err) => return CallToolResult::error(err.to_string()),
+            };
+
             let mut git_args = vec!["add".to_owned()];
             if parsed.all {
                 git_args.push("-A".to_owned());
+                if repo_cfg.protect_env_files {
+                    git_args.push("--".to_owned());
+                    git_args.push(".".to_owned());
+                    push_env_exclusions(&mut git_args);
+                }
             } else if parsed.paths.is_empty() {
                 return CallToolResult::error("provide either 'paths' or set 'all': true");
             } else {
+                for p in &parsed.paths {
+                    if let Err(err) = sandbox.validate_relative_path(p) {
+                        return CallToolResult::error(err.to_string());
+                    }
+                }
                 git_args.push("--".to_owned());
                 git_args.extend(parsed.paths);
             }
@@ -658,8 +689,10 @@ impl ToolHandler for GitPushTool {
                 Ok(v) => v,
                 Err(err) => return CallToolResult::error(format!("invalid arguments: {err}")),
             };
-            if parsed.remote.starts_with('-') {
-                return CallToolResult::error("invalid remote name");
+            if !is_safe_git_remote_name(&parsed.remote) {
+                return CallToolResult::error(
+                    "invalid remote name: only configured remote aliases (alphanumeric, '.', '_', '-') are allowed; external URLs are forbidden",
+                );
             }
             let mut git_args = vec!["push".to_owned()];
             if parsed.set_upstream {
@@ -669,8 +702,10 @@ impl ToolHandler for GitPushTool {
             if let Some(branch) = parsed.branch
                 && !branch.trim().is_empty()
             {
-                if branch.starts_with('-') {
-                    return CallToolResult::error("invalid branch name");
+                if !is_safe_git_push_branch(&branch) {
+                    return CallToolResult::error(
+                        "invalid branch name: force-push ('+'), refspec/deletion (':'), '..' ranges, and flags ('-') are forbidden",
+                    );
                 }
                 git_args.push(branch);
             }
@@ -687,5 +722,58 @@ impl ToolHandler for GitPushTool {
                 Err(e) => CallToolResult::error(e),
             }
         })
+    }
+}
+
+fn push_env_exclusions(git_args: &mut Vec<String>) {
+    git_args.push(":(exclude).env".to_owned());
+    git_args.push(":(exclude).env.*".to_owned());
+    git_args.push(":(exclude)**/.env".to_owned());
+    git_args.push(":(exclude)**/.env.*".to_owned());
+}
+
+fn is_safe_git_remote_name(remote: &str) -> bool {
+    let trimmed = remote.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.starts_with('-')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_safe_git_push_branch(branch: &str) -> bool {
+    let trimmed = branch.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && !trimmed.starts_with('-')
+        && !trimmed.starts_with('+')
+        && !trimmed.contains(':')
+        && !trimmed.contains("..")
+        && !trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_push_validation_blocks_force_delete_and_external_urls() {
+        assert!(is_safe_git_remote_name("origin"));
+        assert!(is_safe_git_remote_name("upstream-1"));
+        assert!(!is_safe_git_remote_name(
+            "https://attacker.example/exfil.git"
+        ));
+        assert!(!is_safe_git_remote_name("git@evil.com:repo.git"));
+        assert!(!is_safe_git_remote_name("--upload-pack=evil"));
+
+        assert!(is_safe_git_push_branch("main"));
+        assert!(is_safe_git_push_branch("feat/new-ui"));
+        assert!(!is_safe_git_push_branch("+HEAD:main"));
+        assert!(!is_safe_git_push_branch(":main"));
+        assert!(!is_safe_git_push_branch("HEAD:refs/heads/main"));
+        assert!(!is_safe_git_push_branch("--force"));
     }
 }

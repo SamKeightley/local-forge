@@ -34,7 +34,8 @@ pub fn build_mcp_router(state: AppState) -> Router {
         .allow_headers(Any)
         .expose_headers([header::HeaderName::from_static(MCP_SESSION_HEADER)]);
 
-    Router::new()
+    // Endpoints consumed by cross-origin browser MCP clients (discovery, token, /mcp).
+    let cors_routes = Router::new()
         .route("/health", get(health))
         .route(
             "/.well-known/oauth-protected-resource",
@@ -52,11 +53,6 @@ pub fn build_mcp_router(state: AppState) -> Router {
             "/.well-known/openid-configuration",
             get(authorization_server_metadata),
         )
-        .route("/oauth/register", post(oauth_register))
-        .route(
-            "/oauth/authorize",
-            get(oauth_authorize_page).post(oauth_authorize_submit),
-        )
         .route("/oauth/token", post(oauth_token))
         .route(
             "/mcp",
@@ -64,8 +60,18 @@ pub fn build_mcp_router(state: AppState) -> Router {
                 .get(mcp_sse_stream)
                 .delete(mcp_delete_session),
         )
+        .layer(cors);
+
+    // Registration and interactive authorization do NOT advertise wildcard CORS so
+    // arbitrary background browser tabs cannot silently register and poll /oauth/authorize.
+    Router::new()
+        .merge(cors_routes)
+        .route("/oauth/register", post(oauth_register))
+        .route(
+            "/oauth/authorize",
+            get(oauth_authorize_page).post(oauth_authorize_submit),
+        )
         .layer(RequestBodyLimitLayer::new(8 * 1024 * 1024))
-        .layer(cors)
         .with_state(state)
 }
 
@@ -140,6 +146,7 @@ fn default_code() -> String {
 
 async fn oauth_authorize_page(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<AuthorizeQuery>,
 ) -> Response {
     if query.response_type != "code" {
@@ -150,13 +157,25 @@ async fn oauth_authorize_page(
             .into_response();
     }
 
-    match state.auth.try_auto_approve_authorization(
-        &query.client_id,
-        &query.redirect_uri,
-        &query.code_challenge,
-        &query.code_challenge_method,
-        &query.scope,
-    ) {
+    // Never auto-approve background cross-origin XHR/fetch requests; require a real
+    // top-level browser navigation (or fall back to the manual Pairing Code form).
+    let fetch_mode = headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok());
+    let is_cross_origin_fetch =
+        headers.contains_key(header::ORIGIN) || fetch_mode.is_some_and(|m| m != "navigate");
+
+    let auto_result = if is_cross_origin_fetch {
+        Ok(None)
+    } else {
+        state.auth.try_auto_approve_authorization(
+            &query.client_id,
+            &query.redirect_uri,
+            &query.code_challenge,
+            &query.code_challenge_method,
+            &query.scope,
+        )
+    };
+
+    match auto_result {
         Ok(Some((code, client_name))) => {
             state.audit.record(AuditEvent {
                 id: Uuid::new_v4(),
@@ -216,6 +235,20 @@ async fn oauth_authorize_submit(
     Form(form): Form<AuthorizeSubmitForm>,
 ) -> Response {
     if form.decision != "approve" {
+        // Validate client_id and registered redirect_uri BEFORE redirecting so the
+        // deny path cannot be abused as an unauthenticated open redirect (CWE-601).
+        if let Err(err) = state.auth.validate_authorize_request(
+            &form.client_id,
+            &form.redirect_uri,
+            &form.code_challenge,
+            &form.code_challenge_method,
+        ) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Html(render_error_page(&err.to_string())),
+            )
+                .into_response();
+        }
         let redirect = append_query_params(
             &form.redirect_uri,
             &[

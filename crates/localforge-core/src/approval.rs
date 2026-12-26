@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
+/// Upper bound on concurrent pending approvals to prevent memory exhaustion.
+const MAX_PENDING_APPROVALS: usize = 256;
+
 /// Outcome chosen by the local user for a pending tool invocation.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -45,11 +48,11 @@ pub enum ApprovalEvent {
         /// Pending approval metadata.
         approval: PendingApproval,
     },
-    /// A previously pending request was resolved (approved, denied, or timed out).
+    /// A previously pending request was resolved (approved, denied, expired, or cancelled).
     Resolved {
         /// Identifier of the resolved request.
         id: Uuid,
-        /// Final resolution label (`"approved"`, `"denied"`, or `"expired"`).
+        /// Final resolution label (`"approved"`, `"denied"`, `"expired"`, or `"cancelled"`).
         status: String,
     },
 }
@@ -59,8 +62,37 @@ struct PendingEntry {
     responder: oneshot::Sender<ApprovalDecision>,
 }
 
+/// RAII drop guard ensuring cancelled or disconnected approval futures never
+/// leak stale entries in [`ApprovalBroker::pending`].
+struct PendingCleanupGuard {
+    pending: Arc<Mutex<HashMap<Uuid, PendingEntry>>>,
+    events: broadcast::Sender<ApprovalEvent>,
+    id: Uuid,
+    armed: bool,
+}
+
+impl Drop for PendingCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let removed = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&self.id))
+            .is_some();
+        if removed {
+            let _ = self.events.send(ApprovalEvent::Resolved {
+                id: self.id,
+                status: "cancelled".to_owned(),
+            });
+        }
+    }
+}
+
 /// Thread-safe broker coordinating interactive approval prompts between MCP tool
-/// handlers and the local-only Web Dashboard.
+/// handlers and the local-only Web Dashboard / Desktop UI.
 #[derive(Clone)]
 pub struct ApprovalBroker {
     pending: Arc<Mutex<HashMap<Uuid, PendingEntry>>>,
@@ -89,6 +121,8 @@ impl ApprovalBroker {
 
     /// Requests interactive approval from the user and awaits their decision or timeout.
     ///
+    /// Cancel-safe: if the awaiting future is dropped (e.g., on HTTP client
+    /// disconnect), the pending entry is immediately cleaned up via RAII drop guard.
     /// Returns [`ApprovalDecision::Approve`] only if the user explicitly approves
     /// before the timeout expires; otherwise returns [`ApprovalDecision::Deny`].
     pub async fn request_approval(
@@ -110,6 +144,9 @@ impl ApprovalBroker {
         let (tx, rx) = oneshot::channel();
 
         if let Ok(mut guard) = self.pending.lock() {
+            if guard.len() >= MAX_PENDING_APPROVALS {
+                return ApprovalDecision::Deny;
+            }
             guard.insert(
                 id,
                 PendingEntry {
@@ -121,11 +158,20 @@ impl ApprovalBroker {
             return ApprovalDecision::Deny;
         }
 
+        let mut cleanup = PendingCleanupGuard {
+            pending: Arc::clone(&self.pending),
+            events: self.events.clone(),
+            id,
+            armed: true,
+        };
+
         let _ = self
             .events
             .send(ApprovalEvent::Requested { approval: info });
 
-        if let Ok(Ok(decision)) = tokio::time::timeout(self.timeout, rx).await {
+        let outcome = tokio::time::timeout(self.timeout, rx).await;
+        cleanup.armed = false;
+        if let Ok(Ok(decision)) = outcome {
             decision
         } else {
             if let Ok(mut guard) = self.pending.lock() {
@@ -214,6 +260,31 @@ mod tests {
 
         let decision = task.await;
         assert!(matches!(decision, Ok(ApprovalDecision::Approve)));
+        assert!(broker.list_pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_broker_cleans_up_on_cancellation() {
+        let broker = ApprovalBroker::new(Duration::from_secs(30));
+        let broker_clone = broker.clone();
+
+        let task = tokio::spawn(async move {
+            broker_clone
+                .request_approval(
+                    "oauth:Gemini".to_owned(),
+                    "write_file".to_owned(),
+                    "demo".to_owned(),
+                    "src/lib.rs".to_owned(),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(broker.list_pending().len(), 1);
+
+        // Simulate client disconnect cancelling the in-flight request future.
+        task.abort();
+        let _ = task.await;
         assert!(broker.list_pending().is_empty());
     }
 }
