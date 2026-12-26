@@ -1,9 +1,10 @@
 //! Top-level `eframe::App` state, embedded Tokio runtime, architectural shell,
 //! persistent top command bar, and global `Ctrl+K` Command Palette.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Order, Sense, Stroke,
@@ -333,6 +334,12 @@ pub struct LocalForgeApp {
     pub probe_result: Arc<Mutex<Option<ProbeResult>>>,
     /// Cached toolchain doctor checks populated asynchronously.
     pub doctor_results: Arc<Mutex<Vec<ToolCheck>>>,
+    /// Pending approval IDs already surfaced via OS window-attention notification.
+    pub seen_approval_ids: HashSet<String>,
+    /// Per-approval draft feedback notes entered by the local owner.
+    pub approval_notes: HashMap<String, String>,
+    /// Toast messages queued by background async tasks (e.g. Git worktree operations).
+    pub async_notice: Arc<Mutex<Option<(String, Tone)>>>,
     /// Currently visible toast message.
     pub toast: Option<Toast>,
 }
@@ -409,6 +416,9 @@ impl LocalForgeApp {
             palette_focus_pending: false,
             probe_result: Arc::new(Mutex::new(None)),
             doctor_results,
+            seen_approval_ids: HashSet::new(),
+            approval_notes: HashMap::new(),
+            async_notice: Arc::new(Mutex::new(None)),
             toast: None,
         })
     }
@@ -471,6 +481,63 @@ impl LocalForgeApp {
             let checks = run_toolchain_doctor().await;
             if let Ok(mut guard) = target.lock() {
                 *guard = checks;
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    /// Spawns an isolated Git worktree `<repo>--wt-<slug>` asynchronously.
+    pub fn spawn_create_worktree(&mut self, ctx: &egui::Context, repo: String) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let slug = format!("agent-{:04x}", secs & 0xffff);
+        let ctrl = self.controller.clone();
+        let notice = Arc::clone(&self.async_notice);
+        let repaint = ctx.clone();
+        self.show_toast(
+            format!("Creating isolated worktree for '{repo}'…"),
+            Tone::Primary,
+        );
+        self.runtime.spawn(async move {
+            let outcome = match ctrl.create_worktree(&repo, &slug).await {
+                Ok(alias) => (
+                    format!("Created isolated worktree '{alias}'"),
+                    Tone::Success,
+                ),
+                Err(err) => (format!("Worktree error: {err}"), Tone::Danger),
+            };
+            if let Ok(mut guard) = notice.lock() {
+                *guard = Some(outcome);
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    /// Removes a managed isolated Git worktree `<parent_repo>--wt-<slug>` asynchronously.
+    pub fn spawn_remove_worktree(
+        &mut self,
+        ctx: &egui::Context,
+        parent_repo: String,
+        slug: String,
+    ) {
+        let ctrl = self.controller.clone();
+        let notice = Arc::clone(&self.async_notice);
+        let repaint = ctx.clone();
+        self.show_toast(
+            format!("Removing worktree '{parent_repo}--wt-{slug}'…"),
+            Tone::Warning,
+        );
+        self.runtime.spawn(async move {
+            let outcome = match ctrl.remove_worktree(&parent_repo, &slug).await {
+                Ok(()) => (
+                    format!("Discarded worktree '{parent_repo}--wt-{slug}'"),
+                    Tone::Success,
+                ),
+                Err(err) => (format!("Remove worktree error: {err}"), Tone::Danger),
+            };
+            if let Ok(mut guard) = notice.lock() {
+                *guard = Some(outcome);
             }
             repaint.request_repaint();
         });
@@ -1206,6 +1273,34 @@ impl eframe::App for LocalForgeApp {
         let palette = self.theme.palette();
         let snap = self.controller.snapshot();
 
+        if let Some((msg, tone)) = self.async_notice.lock().ok().and_then(|mut g| g.take()) {
+            self.show_toast(msg, tone);
+        }
+
+        // Request OS taskbar/dock user attention whenever new pending approvals arrive.
+        let active_ids: HashSet<String> = snap
+            .pending_approvals
+            .iter()
+            .map(|a| a.id.to_string())
+            .collect();
+        self.seen_approval_ids.retain(|id| active_ids.contains(id));
+        self.approval_notes.retain(|id, _| active_ids.contains(id));
+        let mut newly_arrived = 0_usize;
+        for item in &snap.pending_approvals {
+            if self.seen_approval_ids.insert(item.id.to_string()) {
+                newly_arrived += 1;
+            }
+        }
+        if newly_arrived > 0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+            self.show_toast(
+                format!("{newly_arrived} new agent action(s) awaiting approval"),
+                Tone::Warning,
+            );
+        }
+
         self.render_sidebar(ctx, palette, &snap);
         self.render_top_bar(ctx, palette, &snap);
 
@@ -1242,7 +1337,7 @@ impl eframe::App for LocalForgeApp {
                                             views::approvals(self, ui, palette, &snap);
                                         }
                                         NavTab::Repositories => {
-                                            views::repositories(self, ui, palette, &snap);
+                                            views::repositories(self, ui, ctx, palette, &snap);
                                         }
                                         NavTab::Activity => {
                                             views::activity(self, ui, ctx, palette, &snap);
