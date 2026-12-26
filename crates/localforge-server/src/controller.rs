@@ -5,13 +5,17 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use chrono::Utc;
 use localforge_auth::{AuthStore, OAuthClientSummary, OAuthTokenSummary, generate_bearer_token};
 use localforge_core::{
-    ApprovalBroker, ApprovalDecision, AuditEvent, AuditLog, Config, CoreResult, PendingApproval,
-    PermissionTier, RepositoryConfig, TunnelConfig, TunnelKind, WorkspaceRegistry,
+    ApprovalBroker, ApprovalDecision, AuditEvent, AuditLog, AuditOutcome, Config, CoreResult,
+    PendingApproval, PermissionTier, RepositoryConfig, RevertStore, RevertSummary,
+    SessionApprovalGrant, TunnelConfig, TunnelKind, WorkspaceRegistry,
 };
 use localforge_mcp::{McpServer, SessionInfo};
-use localforge_tools::build_mcp_server;
+use localforge_tools::{
+    build_mcp_server_with_reverts, create_managed_worktree, remove_managed_worktree,
+};
 use localforge_tunnel::{ActiveTunnel, find_existing_cloudflared, start_tunnel};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -95,6 +99,10 @@ pub struct BridgeSnapshot {
     pub repos: Vec<RepositoryConfig>,
     /// Pending interactive approval requests.
     pub pending_approvals: Vec<PendingApproval>,
+    /// Active 15-minute scoped session auto-approval grants.
+    pub active_grants: Vec<SessionApprovalGrant>,
+    /// Recent pre-mutation file snapshots available for 1-click Revert.
+    pub reverts: Vec<RevertSummary>,
     /// Active MCP client sessions.
     pub sessions: Vec<SessionInfo>,
     /// Registered OAuth 2.1 clients.
@@ -128,6 +136,7 @@ pub struct BridgeController {
     auth: AuthStore,
     audit: AuditLog,
     approvals: ApprovalBroker,
+    reverts: RevertStore,
     mcp: McpServer,
     state: AppState,
     inner: Arc<Mutex<Inner>>,
@@ -161,8 +170,15 @@ impl BridgeController {
         let registry = WorkspaceRegistry::new(cfg, Some(config_path.clone()));
         let audit = AuditLog::default();
         let approvals = ApprovalBroker::default();
-        let auth = AuthStore::new(bearer_token);
-        let mcp = build_mcp_server(registry.clone(), audit.clone(), Some(approvals.clone()));
+        let reverts = RevertStore::default();
+        let auth_state_path = config_path.with_file_name("auth-state.json");
+        let auth = AuthStore::with_state_path(bearer_token, auth_state_path);
+        let mcp = build_mcp_server_with_reverts(
+            registry.clone(),
+            audit.clone(),
+            Some(approvals.clone()),
+            reverts.clone(),
+        );
         let state = AppState::new(
             mcp.clone(),
             registry.clone(),
@@ -171,7 +187,8 @@ impl BridgeController {
             approvals.clone(),
             &initial_url,
             tunnel_kind,
-        );
+        )
+        .with_reverts(reverts.clone());
 
         Ok(Self {
             config_path,
@@ -179,6 +196,7 @@ impl BridgeController {
             auth,
             audit,
             approvals,
+            reverts,
             mcp,
             state,
             inner: Arc::new(Mutex::new(Inner {
@@ -399,6 +417,8 @@ impl BridgeController {
             repos: config.repositories.clone(),
             config,
             pending_approvals: self.approvals.list_pending(),
+            active_grants: self.approvals.list_active_grants(),
+            reverts: self.reverts.list_recent(),
             sessions: self.mcp.active_sessions(),
             oauth_clients: self.auth.list_clients(),
             oauth_tokens: self.auth.list_active_tokens(),
@@ -418,7 +438,9 @@ impl BridgeController {
         tier: PermissionTier,
         description: Option<String>,
     ) -> CoreResult<RepositoryConfig> {
-        self.registry.add_repo(name, path, tier, description)
+        let repo = self.registry.add_repo(name, path, tier, description)?;
+        self.mcp.notify_resources_changed();
+        Ok(repo)
     }
 
     /// Updates a repository's enabled state, permission tier, and safety guards.
@@ -434,8 +456,11 @@ impl BridgeController {
         protect_env_files: Option<bool>,
         require_approval: Option<bool>,
     ) -> CoreResult<RepositoryConfig> {
-        self.registry
-            .update_repo(name, enabled, tier, protect_env_files, require_approval)
+        let repo =
+            self.registry
+                .update_repo(name, enabled, tier, protect_env_files, require_approval)?;
+        self.mcp.notify_resources_changed();
+        Ok(repo)
     }
 
     /// Removes a repository by alias and persists `config.toml`.
@@ -444,7 +469,9 @@ impl BridgeController {
     ///
     /// Returns [`localforge_core::CoreError`] if the alias does not exist or saving fails.
     pub fn remove_repo(&self, name: &str) -> CoreResult<()> {
-        self.registry.remove_repo(name)
+        self.registry.remove_repo(name)?;
+        self.mcp.notify_resources_changed();
+        Ok(())
     }
 
     /// Updates tunnel and server settings in `config.toml` (applied on next bridge start).
@@ -475,6 +502,75 @@ impl BridgeController {
     /// Resolves a pending interactive approval request.
     pub fn resolve_approval(&self, id: Uuid, decision: ApprovalDecision) -> bool {
         self.approvals.resolve(id, decision)
+    }
+
+    /// Resolves a pending interactive approval request with an optional owner feedback note.
+    pub fn resolve_approval_with_note(
+        &self,
+        id: Uuid,
+        decision: ApprovalDecision,
+        note: Option<String>,
+    ) -> bool {
+        self.approvals.resolve_with_note(id, decision, note)
+    }
+
+    /// Revokes an active 15-minute scoped session approval grant early.
+    pub fn revoke_approval_grant(&self, id: Uuid) -> bool {
+        self.approvals.revoke_grant(id)
+    }
+
+    /// Restores a mutated file from checkpoint `id` to its exact pre-mutation state
+    /// and logs a `"revert:file"` audit event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`localforge_core::CoreError`] if the checkpoint does not exist,
+    /// was already reverted, or fails sandbox/disk validation.
+    pub fn revert_mutation(&self, id: Uuid) -> CoreResult<RevertSummary> {
+        let summary = self.reverts.revert(id, &self.registry)?;
+        self.audit.record(AuditEvent {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            actor: "owner:local".to_owned(),
+            action: "revert:file".to_owned(),
+            repo: Some(summary.repo.clone()),
+            summary: format!(
+                "Reverted {} change on {}",
+                summary.tool, summary.relative_path
+            ),
+            duration_ms: 0,
+            outcome: AuditOutcome::Success,
+            revert_id: None,
+        });
+        Ok(summary)
+    }
+
+    /// Creates an isolated Git worktree `<repo>/.localforge-worktrees/<slug>` on
+    /// branch `lf/<slug>` and auto-registers `<repo>--wt-<slug>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error message if `git worktree add` or registration fails.
+    pub async fn create_worktree(&self, repo: &str, slug: &str) -> Result<String, String> {
+        let val = create_managed_worktree(&self.registry, repo, slug, None).await?;
+        self.mcp.notify_resources_changed();
+        Ok(val
+            .get("worktree_repo_alias")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(slug)
+            .to_owned())
+    }
+
+    /// Removes a managed Git worktree `<parent_repo>/.localforge-worktrees/<slug>`
+    /// and unregisters `<parent_repo>--wt-<slug>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error message if `git worktree remove` fails.
+    pub async fn remove_worktree(&self, parent_repo: &str, slug: &str) -> Result<(), String> {
+        let _ = remove_managed_worktree(&self.registry, parent_repo, slug).await?;
+        self.mcp.notify_resources_changed();
+        Ok(())
     }
 
     /// Rotates the persistent Bearer access token and saves it to `config.toml`.
@@ -674,7 +770,7 @@ pub async fn probe_mcp_endpoint(mcp_url: &str, bearer_token: &str) -> ProbeResul
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": "2025-06-18",
                 "clientInfo": { "name": "localforge-self-test", "version": env!("CARGO_PKG_VERSION") }
             }
         }))

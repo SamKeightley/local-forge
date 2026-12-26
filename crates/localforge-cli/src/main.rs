@@ -10,11 +10,12 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use localforge_auth::{AuthStore, generate_bearer_token};
 use localforge_core::{
-    ApprovalBroker, AuditLog, Config, PermissionTier, TunnelConfig, TunnelKind, WorkspaceRegistry,
+    ApprovalBroker, AuditLog, Config, PermissionTier, RevertStore, TunnelConfig, TunnelKind,
+    WorkspaceRegistry,
 };
 use localforge_mcp::run_stdio;
 use localforge_server::{AppState, build_dashboard_router, build_mcp_router};
-use localforge_tools::build_mcp_server;
+use localforge_tools::{build_mcp_server, build_mcp_server_with_reverts};
 use localforge_tunnel::start_tunnel;
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
@@ -355,6 +356,39 @@ async fn cmd_stdio(config_path: &Path) -> Result<(), String> {
     run_stdio(server).await.map_err(|e| e.to_string())
 }
 
+fn build_up_state(
+    config_path: &Path,
+    cfg: &Config,
+    bearer_token: String,
+    mcp_port: u16,
+    dashboard_enabled: bool,
+    tunnel_kind: TunnelKind,
+) -> AppState {
+    let registry = WorkspaceRegistry::new(cfg.clone(), Some(config_path.to_path_buf()));
+    let audit = AuditLog::default();
+    let approvals = ApprovalBroker::default();
+    let reverts = RevertStore::default();
+    let auth =
+        AuthStore::with_state_path(bearer_token, config_path.with_file_name("auth-state.json"));
+    let mcp = build_mcp_server_with_reverts(
+        registry.clone(),
+        audit.clone(),
+        dashboard_enabled.then(|| approvals.clone()),
+        reverts.clone(),
+    );
+    let initial_url = format!("http://127.0.0.1:{mcp_port}");
+    AppState::new(
+        mcp,
+        registry,
+        auth,
+        audit,
+        approvals,
+        &initial_url,
+        tunnel_kind,
+    )
+    .with_reverts(reverts)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_up(
     config_path: &Path,
@@ -383,24 +417,12 @@ async fn cmd_up(
         tunnel_cfg.public_url = Some(url);
     }
 
-    let registry = WorkspaceRegistry::new(cfg.clone(), Some(config_path.to_path_buf()));
-    let audit = AuditLog::default();
-    let approvals = ApprovalBroker::default();
-    let auth = AuthStore::new(bearer_token.clone());
-    let mcp = build_mcp_server(
-        registry.clone(),
-        audit.clone(),
-        dashboard_enabled.then(|| approvals.clone()),
-    );
-
-    let initial_url = format!("http://127.0.0.1:{mcp_port}");
-    let state = AppState::new(
-        mcp,
-        registry.clone(),
-        auth.clone(),
-        audit,
-        approvals,
-        &initial_url,
+    let state = build_up_state(
+        config_path,
+        &cfg,
+        bearer_token,
+        mcp_port,
+        dashboard_enabled,
         tunnel_cfg.kind,
     );
 
