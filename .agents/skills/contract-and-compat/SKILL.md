@@ -1,9 +1,6 @@
 ---
 name: contract-and-compat
-description: >-
-  Audits public API, CLI, wire, and SDK contracts for RFC 9457 error uniformity,
-  idempotency keys, bounded cursor pagination, automated schema breaking-change
-  diffs, and N/N-1 wire compatibility. Use before merging interface changes or releases.
+description: Use before merging API, CLI, SDK, or wire changes to audit RFC 9457 errors, idempotency, pagination, and N/N-1 schema compatibility.
 ---
 
 # Contract & Wire Compatibility Audit

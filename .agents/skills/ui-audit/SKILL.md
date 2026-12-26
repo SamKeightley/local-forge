@@ -1,10 +1,6 @@
 ---
 name: ui-audit
-description: >-
-  Use this skill to verify that a web or desktop user interface is not only
-  visually polished but structurally sound—checking design token adherence,
-  view/logic separation, 5 UI states, WCAG 2.2 accessibility (axe-core +
-  keyboard Tab test), async race safety, and Core Web Vitals / frame budgets.
+description: Use when auditing web or desktop UIs to verify design tokens, view/logic separation, 5 UI states, WCAG 2.2 a11y, and frame/CWV budgets.
 ---
 
 # Convergent UI Engineering Audit

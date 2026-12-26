@@ -1,9 +1,6 @@
 ---
 name: incident-and-forensics
-description: >-
-  Executes mitigate-first live outage response, pre-restart volatile forensic
-  capture, Bayesian causal bisection, and blameless 5-Whys postmortems graduated
-  into permanent regression tests or fitness gates. Use during incidents or reviews.
+description: Use during live outages or postmortems to run mitigate-first triage, volatile forensic capture, causal bisection, and 5-Whys gates.
 ---
 
 # Incident Triage & Forensic Postmortem

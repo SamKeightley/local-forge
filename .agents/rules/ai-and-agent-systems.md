@@ -1,5 +1,5 @@
 ---
-description: Universal AI pipeline, model inference, and agentic tool standards covering eval-driven development, safe tensor loading, quantization drift, VRAM/token budgets, structured outputs, Lethal Trifecta security, and Dual-Sympathy MCP/CLI contracts.
+description: Universal AI pipeline, model inference, and agentic tool standards covering eval-driven development, safe tensor loading, quantization drift, VRAM/token budgets, structured outputs, Lethal Trifecta security, confined MCP sandboxing, and progressive-disclosure Meta-MCP gateways.
 ---
 
 # AI Pipelines, Inference & Agent Tool Standards
@@ -11,3 +11,5 @@ description: Universal AI pipeline, model inference, and agentic tool standards 
 - **Grammar-constrained & schema-validated outputs:** Never parse free-form LLM prose with brittle regexes for downstream actions—use constrained decoding/structured outputs validated against strict JSON Schema/Pydantic/Zod types with explicit fallback handling.
 - **Prompt-injection & Lethal Trifecta defense:** Treat all retrieved documents, web pages, emails, tool outputs, and user uploads as untrusted data, never instructions. Break the **Lethal Trifecta**—never let an agent simultaneously access **(1) private/sensitive data**, **(2) untrusted external text**, and **(3) unconfirmed outbound exfiltration/mutation** (network calls, webhooks, emails, writes) without hard capability isolation or explicit human confirmation.
 - **Dual-Sympathy MCP & agent CLI contracts:** Enforce strict tool output byte/line ceilings with opaque pagination cursors (never dump unbounded payloads into context), declare accurate `readOnlyHint`/`destructiveHint`/`idempotentHint` annotations, provide `--dry-run` / preview modes for mutations, and return concise self-correcting error diagnostics naming the invalid parameter and expected format.
+- **Confined MCP file-root sandboxing:** Require explicit `--read-root` and `--write-root` flags at startup on local agent and MCP server entry points (failing closed when omitted), and canonicalize paths to refuse any read, write, or symlink escape outside those roots.
+- **4-tool progressive-disclosure Meta-MCP gateway:** When exposing large tool catalogs (>15–20 tools across services or apps), expose 4 bounded discovery and invocation meta-tools (`list_apps_or_domains`, `find_tools`, `describe_tool`, `call_tool`) rather than flooding model context with hundreds of tool schemas upfront.
