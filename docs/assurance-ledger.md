@@ -33,7 +33,7 @@
 
 | ID | Risk Summary | Rationale / Compensating Control | Approved By & Date |
 | :--- | :--- | :--- | :--- |
-| AR-01 | `cargo-audit` & `cargo-mutants` not installed in local environment | `cargo-deny` available; CI runs strict `clippy -D warnings`, `rustdoc -D warnings`, `test`, and MSRV 1.85 check across Linux, macOS, and Windows. | Audit baseline · 2026-12-26 |
+| AR-01 | `cargo-audit` & `cargo-mutants` not installed in local environment | `cargo-deny` available; CI runs strict `clippy -D warnings`, `rustdoc -D warnings`, `test`, and MSRV 1.88 check across Linux, macOS, and Windows. | Audit baseline · 2026-12-26 |
 | AR-02 | Grandchild process-group cleanup (`killpg`/Win32 Job Objects) on `run_tests` timeout | Direct child is killed via `start_kill()` + `kill_on_drop(true)` without `unsafe`; OS Job Objects / `setpgid` require `unsafe` or external crate (`#forbid(unsafe_code)` invariant). | Audit baseline · 2026-12-26 |
 | AR-04 | Remote attacker polling a permanent tunnel URL during user's 90s 1-click auto-pair window | Cross-origin browser tab stealing is blocked (`Sec-Fetch-Mode` + scoped CORS); one-shot window auto-closes on first use and is only active for 90s when user clicks 1-click Connect. | Audit baseline · 2026-12-26 |
 

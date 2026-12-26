@@ -2,7 +2,7 @@
 
 > Zero-unsafe Rust MCP bridge connecting cloud AI agents (Gemini, Claude, ChatGPT) and local stdio agents to sandboxed local repositories, test runners, Git workflows, and GitHub CLI.
 
-- **Stack:** Rust (Edition 2024, MSRV 1.85, 10-crate Cargo workspace), Axum 0.8 + Tokio 1.44, OAuth 2.1 (PKCE S256 / RFC 7591 DCR / RFC 9728+8414), egui/eframe 0.31 desktop UI, ratatui 0.29 TUI, Cloudflare/Tailscale HTTPS tunnels
+- **Stack:** Rust (Edition 2024, MSRV 1.88, 10-crate Cargo workspace), Axum 0.8 + Tokio 1.44, OAuth 2.1 (PKCE S256 / RFC 7591 DCR / RFC 9728+8414), egui/eframe 0.31 desktop UI, ratatui 0.29 TUI, Cloudflare/Tailscale HTTPS tunnels
 - **Single Source of Truth:** This file and `.agents/` govern all coding agents. Check `.agents/handoff.md` (if present) and any local `AGENTS.md` in subdirectories you touch.
 
 ## Commands
@@ -49,7 +49,7 @@
 ## Known Landmines & Non-Obvious Rules
 
 - **Strict Workspace Lints:** `#![forbid(unsafe_code)]`, `missing_docs = "deny"`, `clippy::all = "deny"`, `pedantic/nursery = "warn"` (`-D warnings` in CI), `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`.
-- **MSRV 1.85 & Rust 1.100+ Lints:** Avoid post-1.85 std APIs (e.g., `floor_char_boundary`); suffix `f32` literals explicitly in `Stroke::new(1.0_f32, ...)`.
+- **MSRV 1.88 & Rust 1.100+ Lints:** Avoid post-1.88 std APIs (e.g., `floor_char_boundary`); suffix `f32` literals explicitly in `Stroke::new(1.0_f32, ...)`.
 - **Windows Desktop Binary Lock:** Stop any running `localforge-desktop.exe` before rebuilding `-p localforge-desktop`.
 - **Localhost-Only Control Plane:** Dashboard (`127.0.0.1:7879`) must NEVER be exposed through the public HTTPS tunnel; only the MCP+OAuth router (`:7878`) is tunneled.
 - **egui Painter Hit-Testing & Radii:** Custom clickable rows (`nav_item`, `command_row`, `audit_row`) must paint text directly via `ui.painter()` (child `Label` widgets steal pointer clicks), and rounded gradients must use true tessellated rounded-rect meshes.
