@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ignore::WalkBuilder;
-use localforge_core::{Capability, WorkspaceRegistry};
+use localforge_core::{Capability, RevertStore, WorkspaceRegistry};
 use localforge_mcp::{
     BoxFuture, CallToolResult, ToolAnnotations, ToolContext, ToolDefinition, ToolHandler,
 };
@@ -55,8 +55,8 @@ pub(crate) async fn read_bounded_utf8_file(
 /// Maximum file size scanned during `search_code` (1 MiB).
 const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Returns all filesystem and code-intelligence MCP tools.
-pub fn tools(registry: WorkspaceRegistry) -> Vec<Arc<dyn ToolHandler>> {
+/// Returns all filesystem MCP tools wired with `reverts` for 1-click Undo snapshots.
+pub fn tools(registry: WorkspaceRegistry, reverts: RevertStore) -> Vec<Arc<dyn ToolHandler>> {
     vec![
         Arc::new(ListReposTool {
             registry: registry.clone(),
@@ -72,14 +72,17 @@ pub fn tools(registry: WorkspaceRegistry) -> Vec<Arc<dyn ToolHandler>> {
         }),
         Arc::new(WriteFileTool {
             registry: registry.clone(),
+            reverts: reverts.clone(),
         }),
         Arc::new(EditFileTool {
             registry: registry.clone(),
+            reverts: reverts.clone(),
         }),
         Arc::new(MultiEditTool {
             registry: registry.clone(),
+            reverts: reverts.clone(),
         }),
-        Arc::new(DeleteFileTool { registry }),
+        Arc::new(DeleteFileTool { registry, reverts }),
     ]
 }
 
@@ -532,6 +535,7 @@ struct WriteFileArgs {
 
 struct WriteFileTool {
     registry: WorkspaceRegistry,
+    reverts: RevertStore,
 }
 
 impl ToolHandler for WriteFileTool {
@@ -559,7 +563,27 @@ impl ToolHandler for WriteFileTool {
         }
     }
 
-    fn call(&self, args: Value, _ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
+    fn preview(&self, args: &Value) -> BoxFuture<'_, Option<String>> {
+        let raw = args.clone();
+        Box::pin(async move {
+            let parsed: WriteFileArgs = serde_json::from_value(raw).ok()?;
+            let (_repo, sandbox) = self
+                .registry
+                .authorize(&parsed.repo, Capability::WriteFiles)
+                .ok()?;
+            let target = sandbox.resolve_for_write(&parsed.path).ok()?;
+            let previous = read_bounded_utf8_file(target.absolute(), MAX_READ_FILE_BYTES)
+                .await
+                .unwrap_or_default();
+            Some(render_unified_diff(
+                &target.display_relative(),
+                &previous,
+                &parsed.content,
+            ))
+        })
+    }
+
+    fn call(&self, args: Value, ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
         Box::pin(async move {
             let parsed: WriteFileArgs = match serde_json::from_value(args) {
                 Ok(v) => v,
@@ -583,6 +607,14 @@ impl ToolHandler for WriteFileTool {
                 .await
                 .unwrap_or_default();
 
+            let revert_cp = self.reverts.snapshot_before_mutation(
+                &parsed.repo,
+                &target.display_relative(),
+                target.absolute(),
+                "write_file",
+                &ctx.actor,
+            );
+
             if let Some(parent) = target.absolute().parent()
                 && let Err(err) = tokio::fs::create_dir_all(parent).await
             {
@@ -591,6 +623,9 @@ impl ToolHandler for WriteFileTool {
 
             if let Err(err) = tokio::fs::write(target.absolute(), parsed.content.as_bytes()).await {
                 return CallToolResult::error(format!("failed to write file: {err}"));
+            }
+            if let Some(cp) = revert_cp {
+                ctx.record_revert(cp);
             }
 
             let diff = render_unified_diff(&target.display_relative(), &previous, &parsed.content);
@@ -615,6 +650,7 @@ struct EditFileArgs {
 
 struct EditFileTool {
     registry: WorkspaceRegistry,
+    reverts: RevertStore,
 }
 
 impl ToolHandler for EditFileTool {
@@ -644,7 +680,49 @@ impl ToolHandler for EditFileTool {
         }
     }
 
-    fn call(&self, args: Value, _ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
+    fn preview(&self, args: &Value) -> BoxFuture<'_, Option<String>> {
+        let raw = args.clone();
+        Box::pin(async move {
+            let parsed: EditFileArgs = serde_json::from_value(raw).ok()?;
+            if parsed.old_text.is_empty() {
+                return None;
+            }
+            let (_repo, sandbox) = self
+                .registry
+                .authorize(&parsed.repo, Capability::WriteFiles)
+                .ok()?;
+            let target = sandbox.resolve_existing(&parsed.path).ok()?;
+            let original = read_bounded_utf8_file(target.absolute(), MAX_READ_FILE_BYTES)
+                .await
+                .ok()?;
+            let count = original.matches(&parsed.old_text).count();
+            if count == 0 || (count > 1 && !parsed.replace_all) {
+                return None;
+            }
+            let effective_reps = if parsed.replace_all { count } else { 1 };
+            if projected_replaced_len(
+                original.len(),
+                parsed.old_text.len(),
+                parsed.new_text.len(),
+                effective_reps,
+            ) > MAX_EDIT_OUTPUT_BYTES
+            {
+                return None;
+            }
+            let updated = if parsed.replace_all {
+                original.replace(&parsed.old_text, &parsed.new_text)
+            } else {
+                original.replacen(&parsed.old_text, &parsed.new_text, 1)
+            };
+            Some(render_unified_diff(
+                &target.display_relative(),
+                &original,
+                &updated,
+            ))
+        })
+    }
+
+    fn call(&self, args: Value, ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
         Box::pin(async move {
             let parsed: EditFileArgs = match serde_json::from_value(args) {
                 Ok(v) => v,
@@ -705,8 +783,18 @@ impl ToolHandler for EditFileTool {
                 original.replacen(&parsed.old_text, &parsed.new_text, 1)
             };
 
+            let revert_cp = self.reverts.snapshot_before_mutation(
+                &parsed.repo,
+                &target.display_relative(),
+                target.absolute(),
+                "edit_file",
+                &ctx.actor,
+            );
             if let Err(err) = tokio::fs::write(target.absolute(), updated.as_bytes()).await {
                 return CallToolResult::error(format!("failed to write edited file: {err}"));
+            }
+            if let Some(cp) = revert_cp {
+                ctx.record_revert(cp);
             }
 
             let diff = render_unified_diff(&target.display_relative(), &original, &updated);
@@ -736,6 +824,7 @@ struct MultiEditArgs {
 
 struct MultiEditTool {
     registry: WorkspaceRegistry,
+    reverts: RevertStore,
 }
 
 impl ToolHandler for MultiEditTool {
@@ -777,7 +866,55 @@ impl ToolHandler for MultiEditTool {
         }
     }
 
-    fn call(&self, args: Value, _ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
+    fn preview(&self, args: &Value) -> BoxFuture<'_, Option<String>> {
+        let raw = args.clone();
+        Box::pin(async move {
+            let parsed: MultiEditArgs = serde_json::from_value(raw).ok()?;
+            if parsed.edits.is_empty() || parsed.edits.len() > MAX_MULTI_EDITS {
+                return None;
+            }
+            let (_repo, sandbox) = self
+                .registry
+                .authorize(&parsed.repo, Capability::WriteFiles)
+                .ok()?;
+            let target = sandbox.resolve_existing(&parsed.path).ok()?;
+            let original = read_bounded_utf8_file(target.absolute(), MAX_READ_FILE_BYTES)
+                .await
+                .ok()?;
+            let mut working = original.clone();
+            for edit in &parsed.edits {
+                if edit.old_text.is_empty() {
+                    return None;
+                }
+                let count = working.matches(&edit.old_text).count();
+                if count == 0 || (count > 1 && !edit.replace_all) {
+                    return None;
+                }
+                let effective = if edit.replace_all { count } else { 1 };
+                if projected_replaced_len(
+                    working.len(),
+                    edit.old_text.len(),
+                    edit.new_text.len(),
+                    effective,
+                ) > MAX_EDIT_OUTPUT_BYTES
+                {
+                    return None;
+                }
+                working = if edit.replace_all {
+                    working.replace(&edit.old_text, &edit.new_text)
+                } else {
+                    working.replacen(&edit.old_text, &edit.new_text, 1)
+                };
+            }
+            Some(render_unified_diff(
+                &target.display_relative(),
+                &original,
+                &working,
+            ))
+        })
+    }
+
+    fn call(&self, args: Value, ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
         Box::pin(async move {
             let parsed: MultiEditArgs = match serde_json::from_value(args) {
                 Ok(v) => v,
@@ -852,8 +989,18 @@ impl ToolHandler for MultiEditTool {
                 total_replacements += count;
             }
 
+            let revert_cp = self.reverts.snapshot_before_mutation(
+                &parsed.repo,
+                &target.display_relative(),
+                target.absolute(),
+                "multi_edit",
+                &ctx.actor,
+            );
             if let Err(err) = tokio::fs::write(target.absolute(), working.as_bytes()).await {
                 return CallToolResult::error(format!("failed to write edited file: {err}"));
+            }
+            if let Some(cp) = revert_cp {
+                ctx.record_revert(cp);
             }
 
             let diff = render_unified_diff(&target.display_relative(), &original, &working);
@@ -874,6 +1021,7 @@ struct DeleteFileArgs {
 
 struct DeleteFileTool {
     registry: WorkspaceRegistry,
+    reverts: RevertStore,
 }
 
 impl ToolHandler for DeleteFileTool {
@@ -900,7 +1048,27 @@ impl ToolHandler for DeleteFileTool {
         }
     }
 
-    fn call(&self, args: Value, _ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
+    fn preview(&self, args: &Value) -> BoxFuture<'_, Option<String>> {
+        let raw = args.clone();
+        Box::pin(async move {
+            let parsed: DeleteFileArgs = serde_json::from_value(raw).ok()?;
+            let (_repo, sandbox) = self
+                .registry
+                .authorize(&parsed.repo, Capability::WriteFiles)
+                .ok()?;
+            let target = sandbox.resolve_existing(&parsed.path).ok()?;
+            Some(
+                read_bounded_utf8_file(target.absolute(), MAX_READ_FILE_BYTES)
+                    .await
+                    .map_or_else(
+                        |_| format!("DELETE {}", target.display_relative()),
+                        |text| render_unified_diff(&target.display_relative(), &text, ""),
+                    ),
+            )
+        })
+    }
+
+    fn call(&self, args: Value, ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
         Box::pin(async move {
             let parsed: DeleteFileArgs = match serde_json::from_value(args) {
                 Ok(v) => v,
@@ -924,8 +1092,21 @@ impl ToolHandler for DeleteFileTool {
                 return CallToolResult::error("delete_file only removes regular files");
             }
 
+            let revert_cp = self.reverts.snapshot_before_mutation(
+                &parsed.repo,
+                &target.display_relative(),
+                target.absolute(),
+                "delete_file",
+                &ctx.actor,
+            );
+
             match tokio::fs::remove_file(target.absolute()).await {
-                Ok(()) => CallToolResult::text(format!("Deleted {}.", target.display_relative())),
+                Ok(()) => {
+                    if let Some(cp) = revert_cp {
+                        ctx.record_revert(cp);
+                    }
+                    CallToolResult::text(format!("Deleted {}.", target.display_relative()))
+                }
                 Err(err) => CallToolResult::error(format!("failed to delete file: {err}")),
             }
         })

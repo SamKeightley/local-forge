@@ -351,6 +351,16 @@ fn handle_tab_action(
                             state.notify("Approval already resolved or expired");
                         }
                     }
+                    KeyCode::Char('m' | 'A') => {
+                        if controller.resolve_approval(item.id, ApprovalDecision::ApproveSession) {
+                            state.notify(format!(
+                                "Allowed {} [{}] for 15 minutes",
+                                item.tool, item.repo
+                            ));
+                        } else {
+                            state.notify("Approval already resolved or expired");
+                        }
+                    }
                     KeyCode::Char('d') => {
                         if controller.resolve_approval(item.id, ApprovalDecision::Deny) {
                             state.notify(format!("Denied {} [{}]", item.tool, item.repo));
@@ -413,13 +423,34 @@ fn handle_tab_action(
                 }
             }
         }
-        TuiTab::Activity => {
-            if code == KeyCode::Char('f') {
+        TuiTab::Activity => match code {
+            KeyCode::Char('f') => {
                 state.filter = state.filter.next();
                 state.selected = 0;
                 state.notify(format!("Activity filter: {}", state.filter.label()));
             }
-        }
+            KeyCode::Char('u') => {
+                let filtered: Vec<_> = snap
+                    .recent_audit
+                    .iter()
+                    .filter(|e| state.filter.matches(e.outcome))
+                    .collect();
+                if let Some(ev) = filtered.get(state.selected) {
+                    if let Some(revert_id) = ev.revert_id {
+                        match controller.revert_mutation(revert_id) {
+                            Ok(sum) => state.notify(format!(
+                                "Reverted {} on {} [{}]",
+                                sum.tool, sum.relative_path, sum.repo
+                            )),
+                            Err(err) => state.notify(format!("Revert failed: {err}")),
+                        }
+                    } else {
+                        state.notify("Selected event has no file revert checkpoint");
+                    }
+                }
+            }
+            _ => {}
+        },
         TuiTab::Clients => {
             if code == KeyCode::Char('x') {
                 if state.selected < snap.oauth_clients.len() {

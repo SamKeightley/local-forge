@@ -184,7 +184,7 @@ impl ToolHandler for RunTestsTool {
         }
     }
 
-    fn call(&self, args: Value, _ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
+    fn call(&self, args: Value, ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
         Box::pin(async move {
             let parsed: RunTestsArgs = match serde_json::from_value(args) {
                 Ok(v) => v,
@@ -258,15 +258,22 @@ impl ToolHandler for RunTestsTool {
             cmd_args.extend(parsed.extra_args);
             let policy = self.registry.command_policy();
 
-            match run_subprocess(
+            ctx.emit_progress(
+                0.1,
+                Some(1.0),
+                format!("Running {program} {}…", cmd_args.join(" ")),
+            );
+            let sub = run_subprocess(
                 program,
                 &cmd_args,
                 sandbox.root(),
                 policy.timeout_secs,
                 policy.max_output_bytes,
             )
-            .await
-            {
+            .await;
+            ctx.emit_progress(1.0, Some(1.0), "Test execution finished");
+
+            match sub {
                 Ok(output) => CallToolResult::json(&json!({
                     "repo": parsed.repo,
                     "ecosystem": eco,
@@ -321,6 +328,23 @@ impl ToolHandler for RunCommandTool {
                 open_world_hint: Some(false),
             }),
         }
+    }
+
+    fn preview(&self, args: &Value) -> BoxFuture<'_, Option<String>> {
+        let preview = serde_json::from_value::<RunCommandArgs>(args.clone())
+            .ok()
+            .map(|p| {
+                let cwd = p
+                    .cwd
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(String::new, |c| format!(" (cwd: {c})"));
+                if p.args.is_empty() {
+                    format!("$ {}{cwd}", p.program)
+                } else {
+                    format!("$ {} {}{cwd}", p.program, p.args.join(" "))
+                }
+            });
+        Box::pin(async move { preview })
     }
 
     fn call(&self, args: Value, _ctx: ToolContext) -> BoxFuture<'_, CallToolResult> {
