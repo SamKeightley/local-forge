@@ -270,6 +270,8 @@ async fn interactive_approval_blocks_until_dashboard_resolves() {
     let deny_req = Request::builder()
         .method(Method::POST)
         .uri(format!("/api/approvals/{}", pending[0].id))
+        .header(header::HOST, "127.0.0.1:7879")
+        .header("x-localforge-dashboard", "1")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({ "decision": ApprovalDecision::Deny }).to_string(),
@@ -318,6 +320,8 @@ async fn dashboard_api_lists_and_updates_repos() {
     let add_req = Request::builder()
         .method(Method::POST)
         .uri("/api/repos")
+        .header(header::HOST, "127.0.0.1:7879")
+        .header("x-localforge-dashboard", "1")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({
@@ -415,4 +419,211 @@ async fn one_shot_pairing_window_auto_approves_then_closes() {
         let Ok(resp) = app.oneshot(req).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
+}
+
+#[tokio::test]
+async fn dashboard_blocks_dns_rebinding_and_csrf() {
+    let registry = WorkspaceRegistry::new(Config::default(), None);
+    let audit = AuditLog::default();
+    let approvals = ApprovalBroker::default();
+    let auth = AuthStore::new(generate_bearer_token());
+    let mcp = build_mcp_server(registry.clone(), audit.clone(), Some(approvals.clone()));
+    let state = AppState::new(
+        mcp,
+        registry,
+        auth,
+        audit,
+        approvals,
+        "http://127.0.0.1:7878",
+        TunnelKind::None,
+    );
+    let dashboard = build_dashboard_router(state);
+
+    // 1. DNS rebinding Host header is rejected with 403 Forbidden.
+    let rebind = Request::builder()
+        .method(Method::GET)
+        .uri("/api/overview")
+        .header(header::HOST, "evil.example:7879")
+        .body(Body::empty());
+    assert!(rebind.is_ok());
+    if let Ok(req) = rebind {
+        let Ok(resp) = dashboard.clone().oneshot(req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // 2. Cross-origin Origin header is rejected with 403 Forbidden.
+    let cross_origin = Request::builder()
+        .method(Method::GET)
+        .uri("/api/overview")
+        .header(header::HOST, "127.0.0.1:7879")
+        .header(header::ORIGIN, "https://attacker.example")
+        .body(Body::empty());
+    assert!(cross_origin.is_ok());
+    if let Ok(req) = cross_origin {
+        let Ok(resp) = dashboard.clone().oneshot(req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // 3. Form/no-cors POST CSRF without X-LocalForge-Dashboard header is rejected.
+    let csrf_rotate = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/rotate-token")
+        .header(header::HOST, "127.0.0.1:7879")
+        .body(Body::empty());
+    assert!(csrf_rotate.is_ok());
+    if let Ok(req) = csrf_rotate {
+        let Ok(resp) = dashboard.oneshot(req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn oauth_deny_blocks_open_redirect_and_cross_origin_autopair() {
+    let registry = WorkspaceRegistry::new(Config::default(), None);
+    let audit = AuditLog::default();
+    let approvals = ApprovalBroker::default();
+    let auth = AuthStore::new(generate_bearer_token());
+    let mcp = build_mcp_server(registry.clone(), audit.clone(), Some(approvals.clone()));
+    let state = AppState::new(
+        mcp,
+        registry,
+        auth.clone(),
+        audit,
+        approvals,
+        "https://demo.trycloudflare.com",
+        TunnelKind::CloudflareQuick,
+    );
+    let app = build_mcp_router(state);
+
+    // 1. Unregistered client + phishing redirect_uri on decision=deny must return 400 (no redirect).
+    let open_redir = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth/authorize")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(
+            "client_id=unknown&redirect_uri=https%3A%2F%2Fphishing.example%2F&scope=&state=1&code_challenge=abc&code_challenge_method=S256&pairing_code=&decision=deny",
+        ));
+    assert!(open_redir.is_ok());
+    if let Ok(req) = open_redir {
+        let Ok(resp) = app.clone().oneshot(req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 2. Cross-origin fetch cannot steal the 1-click auto-pairing window.
+    let reg = auth.register_client(localforge_auth::ClientRegistrationRequest {
+        client_name: Some("Tab".to_owned()),
+        redirect_uris: vec!["https://tab.example/cb".to_owned()],
+        grant_types: vec![],
+        response_types: vec![],
+        token_endpoint_auth_method: None,
+    });
+    assert!(reg.is_ok());
+    let Ok(reg) = reg else { return };
+    let _ = auth.open_pairing_window(60);
+
+    let uri = format!(
+        "/oauth/authorize?client_id={}&redirect_uri=https%3A%2F%2Ftab.example%2Fcb&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=xyz",
+        reg.client_id
+    );
+    let fetch_req = Request::builder()
+        .method(Method::GET)
+        .uri(&uri)
+        .header("sec-fetch-mode", "cors")
+        .body(Body::empty());
+    assert!(fetch_req.is_ok());
+    if let Ok(req) = fetch_req {
+        let Ok(resp) = app.oneshot(req).await;
+        // Must NOT auto-approve (303); must fall back to manual consent HTML (200) and keep window intact.
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(auth.pairing_window_remaining_secs().is_some());
+    }
+}
+
+#[tokio::test]
+async fn require_approval_fails_closed_without_broker_and_read_file_rejects_inverted_range() {
+    let dir = tempfile::tempdir().ok();
+    assert!(dir.is_some());
+    let Some(dir) = dir else { return };
+    assert!(std::fs::write(dir.path().join("notes.txt"), "line1\nline2\nline3\n").is_ok());
+
+    let registry = WorkspaceRegistry::new(Config::default(), None);
+    assert!(
+        registry
+            .add_repo(
+                "strict".to_owned(),
+                dir.path().to_path_buf(),
+                PermissionTier::Dev,
+                None
+            )
+            .is_ok()
+    );
+    assert!(
+        registry
+            .update_repo("strict", None, None, None, Some(true))
+            .is_ok()
+    );
+
+    let audit = AuditLog::default();
+    let token = generate_bearer_token();
+    let auth = AuthStore::new(token.clone());
+    // Intentionally pass approvals = None (simulating --no-dashboard or stdio).
+    let mcp = build_mcp_server(registry.clone(), audit.clone(), None);
+    let state = AppState::new(
+        mcp,
+        registry,
+        auth,
+        audit,
+        ApprovalBroker::default(),
+        "http://127.0.0.1:7878",
+        TunnelKind::None,
+    );
+    let app = build_mcp_router(state);
+
+    // Mutating write_file must fail closed.
+    let write_resp = send_mcp(
+        &app,
+        Some(&token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "write_file",
+                "arguments": { "repo": "strict", "path": "nope.txt", "content": "x" }
+            }
+        }),
+    )
+    .await;
+    let payload = body_json(write_resp.into_body()).await;
+    assert_eq!(
+        payload.pointer("/result/isError").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(!dir.path().join("nope.txt").exists());
+
+    // Inverted read_file range (end_line < start_line) must return clean error, never panic.
+    let read_resp = send_mcp(
+        &app,
+        Some(&token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": { "repo": "strict", "path": "notes.txt", "start_line": 3, "end_line": 1 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(read_resp.status(), StatusCode::OK);
+    let read_payload = body_json(read_resp.into_body()).await;
+    assert_eq!(
+        read_payload
+            .pointer("/result/isError")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
 }

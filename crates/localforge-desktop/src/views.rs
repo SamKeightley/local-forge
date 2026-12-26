@@ -347,21 +347,35 @@ pub fn overview(
     // 5. Recent Activity Pulse (clicking any event jumps straight into the Inspector)
     ui.add_space(space::CARD_GAP);
     card(ui, palette, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                section_header(
-                    ui,
-                    palette,
-                    "Recent Activity",
-                    Some("Click any event to open its structured detail inspector."),
-                );
+        if ui.available_width() < 520.0 {
+            section_header(
+                ui,
+                palette,
+                "Recent Activity",
+                Some("Click any event to open its structured detail inspector."),
+            );
+            ui.add_space(space::SM);
+            if secondary_button(ui, palette, "View All").clicked() {
+                app.tab = NavTab::Activity;
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 104.0).max(160.0));
+                    section_header(
+                        ui,
+                        palette,
+                        "Recent Activity",
+                        Some("Click any event to open its structured detail inspector."),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, palette, "View All").clicked() {
+                        app.tab = NavTab::Activity;
+                    }
+                });
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if secondary_button(ui, palette, "View All").clicked() {
-                    app.tab = NavTab::Activity;
-                }
-            });
-        });
+        }
         ui.add_space(space::MD);
         if snap.recent_audit.is_empty() {
             ui.label(
@@ -430,43 +444,79 @@ fn setup_progress_rail(
             ui.set_width(ui.available_width());
             if ui.available_width() >= 620.0 {
                 ui.columns(3, |cols| {
-                    if step_pill(&mut cols[0], palette, 1, "Add a local repo", step1_done).clicked()
+                    if step_pill(
+                        &mut cols[0],
+                        palette,
+                        1,
+                        "Add a local repo",
+                        step1_done,
+                        !step1_done,
+                    )
+                    .clicked()
                         && !step1_done
                     {
                         app.add_repo.open = true;
                         app.tab = NavTab::Repositories;
                     }
-                    let _ = step_pill(&mut cols[1], palette, 2, "HTTPS tunnel active", step2_done);
+                    let _ = step_pill(
+                        &mut cols[1],
+                        palette,
+                        2,
+                        "HTTPS tunnel active",
+                        step2_done,
+                        false,
+                    );
                     let _ = step_pill(
                         &mut cols[2],
                         palette,
                         3,
                         "Pair Gemini / Claude / ChatGPT",
                         step3_done,
+                        false,
                     );
                 });
             } else {
                 ui.vertical(|ui| {
-                    if step_pill(ui, palette, 1, "Add a local repo", step1_done).clicked()
+                    if step_pill(ui, palette, 1, "Add a local repo", step1_done, !step1_done)
+                        .clicked()
                         && !step1_done
                     {
                         app.add_repo.open = true;
                         app.tab = NavTab::Repositories;
                     }
-                    let _ = step_pill(ui, palette, 2, "HTTPS tunnel active", step2_done);
-                    let _ = step_pill(ui, palette, 3, "Pair Gemini / Claude / ChatGPT", step3_done);
+                    let _ = step_pill(ui, palette, 2, "HTTPS tunnel active", step2_done, false);
+                    let _ = step_pill(
+                        ui,
+                        palette,
+                        3,
+                        "Pair Gemini / Claude / ChatGPT",
+                        step3_done,
+                        false,
+                    );
                 });
             }
         });
 }
 
-fn step_pill(ui: &mut Ui, palette: Palette, number: u8, label: &str, done: bool) -> Response {
+fn step_pill(
+    ui: &mut Ui,
+    palette: Palette,
+    number: u8,
+    label: &str,
+    done: bool,
+    interactive: bool,
+) -> Response {
     let desired = vec2(ui.available_width(), 26.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let resp = if done {
-        resp
+    let sense = if interactive {
+        Sense::click()
     } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let resp = if interactive {
         resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
     };
 
     let painter = ui.painter();
@@ -671,11 +721,11 @@ fn quick_connect_card(
                     display_tok,
                     &snap.bearer_token,
                     |ui| {
-                        if danger_button(ui, palette, "Rotate").clicked() {
-                            rotate_tok = true;
-                        }
                         if secondary_button(ui, palette, reveal_label).clicked() {
                             toggle_reveal = true;
+                        }
+                        if danger_button(ui, palette, "Rotate").clicked() {
+                            rotate_tok = true;
                         }
                     },
                 ) {
@@ -804,17 +854,25 @@ pub fn approvals(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &
             ui.add_space(space::MD);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_button(ui, palette, "Approve").clicked() {
-                    let _ = app
+                    if app
                         .controller
-                        .resolve_approval(item.id, ApprovalDecision::Approve);
-                    app.show_toast(format!("Approved {}", item.tool), Tone::Success);
+                        .resolve_approval(item.id, ApprovalDecision::Approve)
+                    {
+                        app.show_toast(format!("Approved {}", item.tool), Tone::Success);
+                    } else {
+                        app.show_toast("Approval already resolved or expired", Tone::Warning);
+                    }
                 }
                 ui.add_space(space::SM);
                 if danger_button(ui, palette, "Deny").clicked() {
-                    let _ = app
+                    if app
                         .controller
-                        .resolve_approval(item.id, ApprovalDecision::Deny);
-                    app.show_toast(format!("Denied {}", item.tool), Tone::Danger);
+                        .resolve_approval(item.id, ApprovalDecision::Deny)
+                    {
+                        app.show_toast(format!("Denied {}", item.tool), Tone::Danger);
+                    } else {
+                        app.show_toast("Approval already resolved or expired", Tone::Warning);
+                    }
                 }
             });
         });
@@ -826,31 +884,55 @@ pub fn approvals(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &
 /// 1-click segmented tier selector, and smooth animated safety switches.
 #[allow(clippy::too_many_lines)]
 pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &BridgeSnapshot) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            page_header(
-                ui,
-                palette,
-                "Repositories",
-                "Sandboxed local folders exposed to connected agents. Changes apply instantly.",
-            );
+    if ui.available_width() < 560.0 {
+        page_header(
+            ui,
+            palette,
+            "Repositories",
+            "Sandboxed local folders exposed to connected agents. Changes apply instantly.",
+        );
+        ui.add_space(space::SM);
+        let label = if app.add_repo.open {
+            "Close Form"
+        } else {
+            "+ Add Repository"
+        };
+        let clicked = if app.add_repo.open {
+            secondary_button(ui, palette, label).clicked()
+        } else {
+            primary_button(ui, palette, label).clicked()
+        };
+        if clicked {
+            app.add_repo.open = !app.add_repo.open;
+        }
+    } else {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - 168.0).max(200.0));
+                page_header(
+                    ui,
+                    palette,
+                    "Repositories",
+                    "Sandboxed local folders exposed to connected agents. Changes apply instantly.",
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if app.add_repo.open {
+                    "Close Form"
+                } else {
+                    "+ Add Repository"
+                };
+                let clicked = if app.add_repo.open {
+                    secondary_button(ui, palette, label).clicked()
+                } else {
+                    primary_button(ui, palette, label).clicked()
+                };
+                if clicked {
+                    app.add_repo.open = !app.add_repo.open;
+                }
+            });
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if app.add_repo.open {
-                "Close Form"
-            } else {
-                "+ Add Repository"
-            };
-            let clicked = if app.add_repo.open {
-                secondary_button(ui, palette, label).clicked()
-            } else {
-                primary_button(ui, palette, label).clicked()
-            };
-            if clicked {
-                app.add_repo.open = !app.add_repo.open;
-            }
-        });
-    });
+    }
 
     ui.add_space(space::LG);
 
@@ -1085,14 +1167,20 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
                                 (PermissionTier::Full, "Full"),
                             ],
                         ) {
-                            let _ = app.controller.update_repo(
+                            match app.controller.update_repo(
                                 &repo.name,
                                 None,
                                 Some(tier),
                                 None,
                                 None,
-                            );
-                            app.show_toast(format!("{} -> {tier}", repo.name), Tone::Primary);
+                            ) {
+                                Ok(_) => app
+                                    .show_toast(format!("{} -> {tier}", repo.name), Tone::Primary),
+                                Err(err) => app.show_toast(
+                                    format!("Failed updating tier: {err}"),
+                                    Tone::Danger,
+                                ),
+                            }
                         }
                     });
                 }
@@ -1111,10 +1199,15 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
                         (PermissionTier::Full, "Full"),
                     ],
                 ) {
-                    let _ = app
+                    match app
                         .controller
-                        .update_repo(&repo.name, None, Some(tier), None, None);
-                    app.show_toast(format!("{} -> {tier}", repo.name), Tone::Primary);
+                        .update_repo(&repo.name, None, Some(tier), None, None)
+                    {
+                        Ok(_) => app.show_toast(format!("{} -> {tier}", repo.name), Tone::Primary),
+                        Err(err) => {
+                            app.show_toast(format!("Failed updating tier: {err}"), Tone::Danger);
+                        }
+                    }
                 }
             }
 
@@ -1147,34 +1240,43 @@ pub fn repositories(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap
 }
 
 fn repo_safety_switches(
-    app: &LocalForgeApp,
+    app: &mut LocalForgeApp,
     ui: &mut Ui,
     palette: Palette,
     repo: &localforge_core::RepositoryConfig,
 ) {
     let mut enabled = repo.enabled;
-    if toggle_switch(ui, palette, &mut enabled).changed() {
-        let _ = app
+    if toggle_switch(ui, palette, &mut enabled).changed()
+        && let Err(err) = app
             .controller
-            .update_repo(&repo.name, Some(enabled), None, None, None);
+            .update_repo(&repo.name, Some(enabled), None, None, None)
+    {
+        app.show_toast(format!("Failed saving repo state: {err}"), Tone::Danger);
     }
     ui.label(TextRole::BodySmall.text("Enabled").color(palette.text));
     ui.add_space(space::MD);
 
     let mut protect_env = repo.protect_env_files;
-    if toggle_switch(ui, palette, &mut protect_env).changed() {
-        let _ = app
-            .controller
-            .update_repo(&repo.name, None, None, Some(protect_env), None);
+    if toggle_switch(ui, palette, &mut protect_env).changed()
+        && let Err(err) =
+            app.controller
+                .update_repo(&repo.name, None, None, Some(protect_env), None)
+    {
+        app.show_toast(format!("Failed saving .env guard: {err}"), Tone::Danger);
     }
     ui.label(TextRole::BodySmall.text("Protect .env").color(palette.text));
     ui.add_space(space::MD);
 
     let mut require_approval = repo.require_approval;
-    if toggle_switch(ui, palette, &mut require_approval).changed() {
-        let _ = app
-            .controller
-            .update_repo(&repo.name, None, None, None, Some(require_approval));
+    if toggle_switch(ui, palette, &mut require_approval).changed()
+        && let Err(err) =
+            app.controller
+                .update_repo(&repo.name, None, None, None, Some(require_approval))
+    {
+        app.show_toast(
+            format!("Failed saving approval policy: {err}"),
+            Tone::Danger,
+        );
     }
     ui.label(
         TextRole::BodySmall
@@ -1480,11 +1582,17 @@ pub fn clients(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &Br
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if danger_button(ui, palette, "Revoke Access").clicked() {
-                                    let _ = app.controller.revoke_oauth_client(&client.client_id);
-                                    app.show_toast(
-                                        format!("Revoked {}", client.client_name),
-                                        Tone::Warning,
-                                    );
+                                    if app.controller.revoke_oauth_client(&client.client_id) {
+                                        app.show_toast(
+                                            format!("Revoked {}", client.client_name),
+                                            Tone::Warning,
+                                        );
+                                    } else {
+                                        app.show_toast(
+                                            "OAuth client was already revoked",
+                                            Tone::Neutral,
+                                        );
+                                    }
                                 }
                             });
                         });
@@ -1542,8 +1650,11 @@ pub fn clients(app: &mut LocalForgeApp, ui: &mut Ui, palette: Palette, snap: &Br
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if secondary_button(ui, palette, "End Session").clicked() {
-                                    let _ = app.controller.terminate_session(&session.id);
-                                    app.show_toast("Terminated MCP session", Tone::Primary);
+                                    if app.controller.terminate_session(&session.id) {
+                                        app.show_toast("Terminated MCP session", Tone::Primary);
+                                    } else {
+                                        app.show_toast("Session already ended", Tone::Neutral);
+                                    }
                                 }
                             });
                         });
@@ -1670,32 +1781,70 @@ pub fn settings(
         divider(ui, palette);
         ui.add_space(space::SM);
 
-        setting_row(
-            ui,
-            palette,
-            "Ports & Command Timeout",
-            "MCP listener port, Dashboard port, and max test/command timeout (seconds).",
-            |ui| {
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        if ui.available_width() < 680.0 {
+            ui.vertical(|ui| {
+                ui.label(
+                    TextRole::LabelStrong
+                        .text("Ports & Command Timeout")
+                        .color(palette.text),
+                );
+                ui.add(
+                    egui::Label::new(
+                        TextRole::BodySmall
+                            .text("MCP listener port, Dashboard port, and max test/command timeout (seconds).")
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(space::SM);
+                ui.horizontal_wrapped(|ui| {
                     ui.label(TextRole::Caption.text("MCP").color(palette.text_faint));
                     ui.add(
-                        egui::TextEdit::singleline(&mut app.settings.mcp_port).desired_width(54.0),
+                        egui::TextEdit::singleline(&mut app.settings.mcp_port).desired_width(58.0),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(TextRole::Caption.text("DASH").color(palette.text_faint));
                     ui.add(
                         egui::TextEdit::singleline(&mut app.settings.dashboard_port)
-                            .desired_width(54.0),
+                            .desired_width(58.0),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(TextRole::Caption.text("SEC").color(palette.text_faint));
                     ui.add(
                         egui::TextEdit::singleline(&mut app.settings.timeout_secs)
-                            .desired_width(50.0),
+                            .desired_width(54.0),
                     );
                 });
-            },
-        );
+            });
+        } else {
+            setting_row(
+                ui,
+                palette,
+                "Ports & Command Timeout",
+                "MCP listener port, Dashboard port, and max test/command timeout (seconds).",
+                |ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(TextRole::Caption.text("MCP").color(palette.text_faint));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.settings.mcp_port)
+                                .desired_width(54.0),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(TextRole::Caption.text("DASH").color(palette.text_faint));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.settings.dashboard_port)
+                                .desired_width(54.0),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(TextRole::Caption.text("SEC").color(palette.text_faint));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.settings.timeout_secs)
+                                .desired_width(50.0),
+                        );
+                    });
+                },
+            );
+        }
 
         ui.add_space(space::LG);
         ui.horizontal(|ui| {
@@ -1840,7 +1989,9 @@ fn audit_row(ui: &mut Ui, palette: Palette, ev: &AuditEvent, selected: bool) -> 
     } else {
         palette.surface
     };
-    let border = if selected {
+    let border = if resp.has_focus() {
+        palette.primary
+    } else if selected {
         palette.primary.gamma_multiply(0.65)
     } else {
         palette.border
@@ -1895,24 +2046,29 @@ fn audit_row(ui: &mut Ui, palette: Palette, ev: &AuditEvent, selected: bool) -> 
     // Timestamp + actor caption to the left of the pill
     let meta = format!("{} · {}", ev.actor, ev.timestamp.format("%H:%M:%S"));
     let meta_galley = painter.layout_no_wrap(meta, TextRole::Caption.font(), palette.text_faint);
-    let show_meta = rect.width() > 380.0;
-    if show_meta {
+    let show_meta = rect.width() > 430.0;
+    let heading_right = if show_meta {
+        let meta_left = chip_rect.left() - meta_galley.size().x - 10.0;
         painter.galley(
-            pos2(
-                chip_rect.left() - meta_galley.size().x - 10.0,
-                meta_galley.size().y.mul_add(-0.5, top_y),
-            ),
+            pos2(meta_left, meta_galley.size().y.mul_add(-0.5, top_y)),
             meta_galley,
             palette.text_faint,
         );
-    }
+        (meta_left - 8.0).max(rect.left() + 24.0)
+    } else {
+        (chip_rect.left() - 8.0).max(rect.left() + 24.0)
+    };
 
-    // Left action + repo title
+    // Left action + repo title clipped cleanly so it never paints over status chips
     let heading = ev
         .repo
         .as_deref()
         .map_or_else(|| ev.action.clone(), |r| format!("{}  [{}]", ev.action, r));
-    painter.text(
+    let heading_clip = Rect::from_min_max(
+        pos2(rect.left() + 14.0, rect.top()),
+        pos2(heading_right, rect.bottom()),
+    );
+    painter.with_clip_rect(heading_clip).text(
         pos2(rect.left() + 16.0, top_y),
         egui::Align2::LEFT_CENTER,
         heading,
@@ -1970,10 +2126,26 @@ fn derive_alias(path: &Path) -> String {
             }
         })
         .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
+    let trimmed = cleaned.trim_start_matches('.').trim_matches('-');
+    let bounded: String = trimmed.chars().take(64).collect();
+    if bounded.is_empty() {
         "repo".to_owned()
     } else {
-        trimmed.to_owned()
+        bounded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_alias_matches_core_repo_name_rules() {
+        assert_eq!(derive_alias(Path::new("/home/user/.dotfiles")), "dotfiles");
+        assert_eq!(derive_alias(Path::new("...---")), "repo");
+        let long = "a".repeat(90);
+        let alias = derive_alias(Path::new(&long));
+        assert_eq!(alias.len(), 64);
+        assert!(localforge_core::registry::validate_repo_name(&alias).is_ok());
     }
 }

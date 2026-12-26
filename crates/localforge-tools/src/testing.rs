@@ -230,6 +230,11 @@ impl ToolHandler for RunTestsTool {
             if let Some(filter) = parsed.filter
                 && !filter.trim().is_empty()
             {
+                if !is_safe_test_filter(&filter) {
+                    return CallToolResult::error(
+                        "invalid test filter: leading '-', path traversal ('..'), and control characters are forbidden",
+                    );
+                }
                 match eco.as_str() {
                     "python" => {
                         cmd_args.push("-k".to_owned());
@@ -243,6 +248,13 @@ impl ToolHandler for RunTestsTool {
                 }
             }
 
+            for arg in &parsed.extra_args {
+                if !is_safe_test_extra_arg(arg) {
+                    return CallToolResult::error(format!(
+                        "disallowed run_tests extra_arg '{arg}': only safe test-runner flags and non-traversal identifiers are permitted (use full-tier run_command for custom tooling)"
+                    ));
+                }
+            }
             cmd_args.extend(parsed.extra_args);
             let policy = self.registry.command_policy();
 
@@ -370,5 +382,78 @@ impl ToolHandler for RunCommandTool {
                 Err(err) => CallToolResult::error(err),
             }
         })
+    }
+}
+
+fn is_safe_test_filter(filter: &str) -> bool {
+    let trimmed = filter.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
+        && !trimmed.bytes().any(|b| b.is_ascii_control())
+}
+
+fn is_safe_test_extra_arg(arg: &str) -> bool {
+    if arg.is_empty() || arg.len() > 128 || arg.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    if matches!(
+        arg,
+        "--" | "--nocapture"
+            | "--verbose"
+            | "-v"
+            | "-vv"
+            | "--quiet"
+            | "-q"
+            | "--workspace"
+            | "--all-targets"
+            | "--lib"
+            | "--bins"
+            | "--tests"
+            | "--ignored"
+            | "--include-ignored"
+            | "--test"
+            | "-p"
+            | "--package"
+            | "-race"
+            | "-x"
+            | "--no-fail-fast"
+            | "--show-output"
+    ) {
+        return true;
+    }
+    if let Some(val) = arg.strip_prefix("--maxfail=") {
+        return !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(val) = arg.strip_prefix("-count=") {
+        return !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit());
+    }
+    // Allow plain test/package identifiers (no leading '-', no path traversal, no slashes).
+    !arg.starts_with('-')
+        && !arg.contains("..")
+        && !arg.contains('/')
+        && !arg.contains('\\')
+        && !arg.contains(':')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_tests_blocks_argument_injection_and_path_escapes() {
+        assert!(is_safe_test_extra_arg("--nocapture"));
+        assert!(is_safe_test_extra_arg("--workspace"));
+        assert!(is_safe_test_extra_arg("-race"));
+        assert!(is_safe_test_extra_arg("my_unit_test"));
+
+        assert!(!is_safe_test_extra_arg("-exec"));
+        assert!(!is_safe_test_extra_arg("--config"));
+        assert!(!is_safe_test_extra_arg("--manifest-path"));
+        assert!(!is_safe_test_extra_arg("../other-repo/Cargo.toml"));
+        assert!(!is_safe_test_extra_arg("../../outside"));
+        assert!(!is_safe_test_filter("--exec"));
+        assert!(!is_safe_test_filter("../escape"));
     }
 }

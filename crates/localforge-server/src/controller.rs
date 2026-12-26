@@ -116,6 +116,8 @@ struct Inner {
     phase: BridgePhase,
     warning: Option<String>,
     handles: Option<RunningHandles>,
+    generation: u64,
+    cancel_start: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Thread-safe bridge controller embedded directly in `localforge-desktop` and `localforge-tui`.
@@ -183,24 +185,33 @@ impl BridgeController {
                 phase: BridgePhase::Stopped,
                 warning: None,
                 handles: None,
+                generation: 0,
+                cancel_start: None,
             })),
         })
     }
 
     /// Starts the MCP HTTP listener, optional local Web Dashboard, and configured HTTPS tunnel.
     ///
-    /// If the bridge is already running, this is a no-op.
+    /// If the bridge is already running or starting, this is a no-op. Cancel-safe
+    /// against concurrent [`Self::stop`] calls via monotonic generation tracking.
+    #[allow(clippy::too_many_lines)]
     pub async fn start(&self) {
-        {
+        let (my_gen, cancel_rx) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
             if matches!(guard.phase, BridgePhase::Running | BridgePhase::Starting) {
                 return;
             }
+            guard.generation = guard.generation.wrapping_add(1);
+            let my_gen = guard.generation;
+            let (tx, rx) = tokio::sync::oneshot::channel();
             guard.phase = BridgePhase::Starting;
             guard.warning = None;
-        }
+            guard.cancel_start = Some(tx);
+            (my_gen, rx)
+        };
 
         let cfg = self.registry.config_snapshot();
         let mcp_port = cfg.server.mcp_port;
@@ -213,7 +224,7 @@ impl BridgeController {
         let mcp_addr: SocketAddr = match format!("{}:{mcp_port}", cfg.server.mcp_host).parse() {
             Ok(addr) => addr,
             Err(err) => {
-                self.set_error(format!("invalid MCP bind address: {err}"));
+                self.set_error_if_gen(my_gen, format!("invalid MCP bind address: {err}"));
                 return;
             }
         };
@@ -221,10 +232,14 @@ impl BridgeController {
         let mcp_listener = match TcpListener::bind(mcp_addr).await {
             Ok(l) => l,
             Err(err) => {
-                self.set_error(format!("failed to bind MCP port {mcp_addr}: {err}"));
+                self.set_error_if_gen(my_gen, format!("failed to bind MCP port {mcp_addr}: {err}"));
                 return;
             }
         };
+
+        if !self.is_current_generation(my_gen) {
+            return;
+        }
 
         let mcp_router = build_mcp_router(self.state.clone());
         let mcp_task = tokio::spawn(async move {
@@ -238,7 +253,7 @@ impl BridgeController {
                 Ok(addr) => addr,
                 Err(err) => {
                     mcp_task.abort();
-                    self.set_error(format!("invalid dashboard bind address: {err}"));
+                    self.set_error_if_gen(my_gen, format!("invalid dashboard bind address: {err}"));
                     return;
                 }
             };
@@ -257,7 +272,10 @@ impl BridgeController {
                 }
                 Err(err) => {
                     mcp_task.abort();
-                    self.set_error(format!("failed to bind dashboard port {dash_addr}: {err}"));
+                    self.set_error_if_gen(
+                        my_gen,
+                        format!("failed to bind dashboard port {dash_addr}: {err}"),
+                    );
                     return;
                 }
             }
@@ -265,7 +283,20 @@ impl BridgeController {
             (None, None)
         };
 
-        let (tunnel, warning) = match start_tunnel(&cfg.tunnel, mcp_port).await {
+        let tunnel_outcome = tokio::select! {
+            _ = cancel_rx => None,
+            res = start_tunnel(&cfg.tunnel, mcp_port) => Some(res),
+        };
+
+        let Some(tunnel_res) = tunnel_outcome else {
+            mcp_task.abort();
+            if let Some(dash) = dashboard_task {
+                dash.abort();
+            }
+            return;
+        };
+
+        let (tunnel, warning) = match tunnel_res {
             Ok(active) => {
                 self.state.set_public_url(active.public_url());
                 (Some(active), None)
@@ -276,25 +307,52 @@ impl BridgeController {
             }
         };
 
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.phase = BridgePhase::Running;
-            guard.warning = warning;
-            guard.handles = Some(RunningHandles {
-                mcp_task,
-                dashboard_task,
-                tunnel,
-                dashboard_url,
-            });
+        let new_handles = RunningHandles {
+            mcp_task,
+            dashboard_task,
+            tunnel,
+            dashboard_url,
+        };
+
+        let rejected = match self.inner.lock() {
+            Ok(mut guard) => {
+                if guard.generation == my_gen {
+                    guard.cancel_start = None;
+                    guard.phase = BridgePhase::Running;
+                    guard.warning = warning;
+                    guard.handles = Some(new_handles);
+                    None
+                } else {
+                    Some(new_handles)
+                }
+            }
+            Err(_) => Some(new_handles),
+        };
+
+        if let Some(handles) = rejected {
+            if let Some(active) = handles.tunnel {
+                active.shutdown().await;
+            }
+            handles.mcp_task.abort();
+            if let Some(dash) = handles.dashboard_task {
+                dash.abort();
+            }
         }
     }
 
-    /// Cleanly stops the HTTPS tunnel and all HTTP listeners.
+    /// Cleanly stops the HTTPS tunnel, cancels any in-flight startup, and shuts
+    /// down all HTTP listeners.
     pub async fn stop(&self) {
-        let taken = self.inner.lock().ok().and_then(|mut guard| {
+        let (cancel, taken) = self.inner.lock().map_or((None, None), |mut guard| {
+            guard.generation = guard.generation.wrapping_add(1);
             guard.phase = BridgePhase::Stopped;
             guard.warning = None;
-            guard.handles.take()
+            (guard.cancel_start.take(), guard.handles.take())
         });
+
+        if let Some(tx) = cancel {
+            let _ = tx.send(());
+        }
 
         if let Some(handles) = taken {
             if let Some(tunnel) = handles.tunnel {
@@ -461,15 +519,25 @@ impl BridgeController {
         &self.config_path
     }
 
-    fn set_error(&self, message: String) {
-        if let Ok(mut guard) = self.inner.lock() {
+    fn is_current_generation(&self, gen_id: u64) -> bool {
+        self.inner.lock().is_ok_and(|g| g.generation == gen_id)
+    }
+
+    fn set_error_if_gen(&self, gen_id: u64, message: String) {
+        if let Ok(mut guard) = self.inner.lock()
+            && guard.generation == gen_id
+        {
+            guard.cancel_start = None;
             guard.phase = BridgePhase::Error(message);
         }
     }
 }
 
-/// Runs asynchronous health checks for local CLI tools (`git`, `gh`, `cloudflared`, `tailscale`).
+/// Runs asynchronous health checks for local CLI tools (`git`, `gh`, `cloudflared`, `tailscale`)
+/// with a strict per-tool timeout so hung CLIs never stall the doctor.
+#[allow(clippy::too_many_lines)]
 pub async fn run_toolchain_doctor() -> Vec<ToolCheck> {
+    let check_timeout = std::time::Duration::from_secs(5);
     let specs = [
         ("git", vec!["--version"], "Required for Git tools"),
         (
@@ -486,9 +554,11 @@ pub async fn run_toolchain_doctor() -> Vec<ToolCheck> {
 
     let mut results = Vec::with_capacity(specs.len() + 2);
     for (bin, args, purpose) in specs {
-        let out = tokio::process::Command::new(bin).args(&args).output().await;
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(&args).kill_on_drop(true);
+        let out = tokio::time::timeout(check_timeout, cmd.output()).await;
         match out {
-            Ok(output) if output.status.success() => {
+            Ok(Ok(output)) if output.status.success() => {
                 let detail = String::from_utf8_lossy(&output.stdout)
                     .lines()
                     .next()
@@ -502,6 +572,12 @@ pub async fn run_toolchain_doctor() -> Vec<ToolCheck> {
                     purpose: purpose.to_owned(),
                 });
             }
+            Err(_) => results.push(ToolCheck {
+                name: bin.to_owned(),
+                installed: false,
+                detail: "timed out (>5s)".to_owned(),
+                purpose: purpose.to_owned(),
+            }),
             _ => results.push(ToolCheck {
                 name: bin.to_owned(),
                 installed: false,
@@ -513,26 +589,29 @@ pub async fn run_toolchain_doctor() -> Vec<ToolCheck> {
 
     // Check both PATH and LocalForge's auto-managed cloudflared binary cache.
     if let Some(cf_bin) = find_existing_cloudflared(None).await {
-        let out = tokio::process::Command::new(&cf_bin)
-            .arg("--version")
-            .output()
-            .await;
-        let detail = out.ok().filter(|o| o.status.success()).map_or_else(
-            || cf_bin.display().to_string(),
-            |o| {
-                let ver = String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("installed")
-                    .trim()
-                    .to_owned();
-                if cf_bin.components().count() > 1 {
-                    format!("{ver} (auto-managed)")
-                } else {
-                    ver
-                }
-            },
-        );
+        let mut cmd = tokio::process::Command::new(&cf_bin);
+        cmd.arg("--version").kill_on_drop(true);
+        let out = tokio::time::timeout(check_timeout, cmd.output()).await;
+        let detail = out
+            .ok()
+            .and_then(Result::ok)
+            .filter(|o| o.status.success())
+            .map_or_else(
+                || cf_bin.display().to_string(),
+                |o| {
+                    let ver = String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or("installed")
+                        .trim()
+                        .to_owned();
+                    if cf_bin.components().count() > 1 {
+                        format!("{ver} (auto-managed)")
+                    } else {
+                        ver
+                    }
+                },
+            );
         results.push(ToolCheck {
             name: "cloudflared".to_owned(),
             installed: true,
@@ -548,14 +627,14 @@ pub async fn run_toolchain_doctor() -> Vec<ToolCheck> {
         });
     }
 
-    let gh_auth = tokio::process::Command::new("gh")
-        .args(["auth", "status"])
-        .output()
-        .await;
+    let mut gh_cmd = tokio::process::Command::new("gh");
+    gh_cmd.args(["auth", "status"]).kill_on_drop(true);
+    let gh_auth = tokio::time::timeout(check_timeout, gh_cmd.output()).await;
     let (installed, detail) = match gh_auth {
-        Ok(out) if out.status.success() => (true, "authenticated".to_owned()),
-        Ok(_) => (false, "not logged in (run `gh auth login`)".to_owned()),
-        Err(_) => (false, "gh CLI unavailable".to_owned()),
+        Ok(Ok(out)) if out.status.success() => (true, "authenticated".to_owned()),
+        Ok(Ok(_)) => (false, "not logged in (run `gh auth login`)".to_owned()),
+        Err(_) => (false, "timed out (>5s)".to_owned()),
+        Ok(Err(_)) => (false, "gh CLI unavailable".to_owned()),
     };
     results.push(ToolCheck {
         name: "gh auth".to_owned(),

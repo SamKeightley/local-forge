@@ -151,6 +151,14 @@ impl McpServer {
         }
     }
 
+    /// Attaches a [`WorkspaceRegistry`] so `require_approval = true` repositories
+    /// fail closed even when no interactive [`ApprovalBroker`] UI is active.
+    #[must_use]
+    pub fn with_registry(mut self, registry: WorkspaceRegistry) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
     /// Attaches a [`WorkspaceRegistry`] and [`ApprovalBroker`] so mutating tool
     /// calls on repositories with `require_approval = true` prompt the local owner.
     #[must_use]
@@ -378,9 +386,23 @@ impl McpServer {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "unknown-client".to_owned());
 
+        let max_sessions = 256_usize;
         let new_session_id = Uuid::new_v4().to_string();
         let now = Utc::now();
+        let idle_cutoff = now - chrono::Duration::hours(24);
         if let Ok(mut guard) = self.sessions.write() {
+            guard.retain(|_, info| info.last_seen_at > idle_cutoff);
+            while guard.len() >= max_sessions {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, info)| info.last_seen_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
             guard.insert(
                 new_session_id.clone(),
                 SessionInfo {
@@ -537,9 +559,7 @@ impl McpServer {
         if is_read_only {
             return None;
         }
-        let (Some(registry), Some(broker), Some(repo_name)) =
-            (&self.registry, &self.approvals, repo_name)
-        else {
+        let (Some(registry), Some(repo_name)) = (&self.registry, repo_name) else {
             return None;
         };
         let needs_approval = registry
@@ -549,6 +569,25 @@ impl McpServer {
         if !needs_approval {
             return None;
         }
+
+        // Fail closed: never execute mutating tools on a `require_approval = true`
+        // repository when no interactive approval broker (Dashboard/Desktop/TUI) is active.
+        let Some(broker) = &self.approvals else {
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.audit.record(AuditEvent {
+                id: Uuid::new_v4(),
+                timestamp: Utc::now(),
+                actor: actor.to_owned(),
+                action: format!("tool:{tool_name}"),
+                repo: Some(repo_name.to_owned()),
+                summary: format!("Blocked (no active approval UI): {arg_summary}"),
+                duration_ms,
+                outcome: AuditOutcome::Denied,
+            });
+            return Some(CallToolResult::error(
+                "action was denied by policy: repository requires interactive approval, but no approval UI/dashboard is active",
+            ));
+        };
 
         let decision = broker
             .request_approval(
@@ -662,6 +701,7 @@ impl McpServer {
 }
 
 fn summarize_args(args: &Value) -> String {
+    const MAX_SUMMARY_CHARS: usize = 512;
     let Some(map) = args.as_object() else {
         return String::new();
     };
@@ -683,10 +723,24 @@ fn summarize_args(args: &Value) -> String {
                         format!("\"{s}\"")
                     }
                 }
-                other => other.to_string(),
+                other => {
+                    let s = other.to_string();
+                    if s.chars().count() > 80 {
+                        let prefix: String = s.chars().take(80).collect();
+                        format!("{prefix}…")
+                    } else {
+                        s
+                    }
+                }
             };
             parts.push(format!("{key}={rendered}"));
         }
     }
-    parts.join(", ")
+    let joined = parts.join(", ");
+    if joined.chars().count() > MAX_SUMMARY_CHARS {
+        let prefix: String = joined.chars().take(MAX_SUMMARY_CHARS).collect();
+        format!("{prefix}…")
+    } else {
+        joined
+    }
 }

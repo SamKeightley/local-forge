@@ -134,7 +134,7 @@ async fn start_cloudflare_quick(
     let mut child = Command::new(&bin)
         .args(["tunnel", "--no-autoupdate", "--url", &target])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -226,7 +226,8 @@ async fn start_cloudflare_named(config: &TunnelConfig) -> TunnelResult<ActiveTun
         })?;
 
     let mut child = Command::new(&bin)
-        .args(["tunnel", "--no-autoupdate", "run", "--token", &token])
+        .args(["tunnel", "--no-autoupdate", "run"])
+        .env("TUNNEL_TOKEN", &token)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -284,7 +285,7 @@ async fn start_tailscale_funnel(
     let mut child = Command::new(bin)
         .args(["funnel", &port_arg])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()

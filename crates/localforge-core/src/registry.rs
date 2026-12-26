@@ -126,19 +126,17 @@ impl WorkspaceRegistry {
             require_approval: false,
         };
 
-        let snapshot = {
-            let mut guard = self
-                .config
-                .write()
-                .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
-            if guard.repositories.iter().any(|r| r.name == name) {
-                return Err(CoreError::RepoAlreadyExists(name));
-            }
-            guard.repositories.push(entry.clone());
-            guard.clone()
-        };
-
-        self.persist(&snapshot)?;
+        let mut guard = self
+            .config
+            .write()
+            .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
+        if guard.repositories.iter().any(|r| r.name == name) {
+            return Err(CoreError::RepoAlreadyExists(name));
+        }
+        let mut candidate = guard.clone();
+        candidate.repositories.push(entry.clone());
+        self.persist(&candidate)?;
+        *guard = candidate;
         Ok(entry)
     }
 
@@ -148,20 +146,18 @@ impl WorkspaceRegistry {
     ///
     /// Returns [`CoreError::RepoNotFound`] if the alias does not exist.
     pub fn remove_repo(&self, name: &str) -> CoreResult<()> {
-        let snapshot = {
-            let mut guard = self
-                .config
-                .write()
-                .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
-            let before = guard.repositories.len();
-            guard.repositories.retain(|r| r.name != name);
-            if guard.repositories.len() == before {
-                return Err(CoreError::RepoNotFound(name.to_owned()));
-            }
-            guard.clone()
-        };
-
-        self.persist(&snapshot)?;
+        let mut guard = self
+            .config
+            .write()
+            .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
+        let mut candidate = guard.clone();
+        let before = candidate.repositories.len();
+        candidate.repositories.retain(|r| r.name != name);
+        if candidate.repositories.len() == before {
+            return Err(CoreError::RepoNotFound(name.to_owned()));
+        }
+        self.persist(&candidate)?;
+        *guard = candidate;
         Ok(())
     }
 
@@ -178,34 +174,32 @@ impl WorkspaceRegistry {
         protect_env_files: Option<bool>,
         require_approval: Option<bool>,
     ) -> CoreResult<RepositoryConfig> {
-        let (updated, snapshot) = {
-            let mut guard = self
-                .config
-                .write()
-                .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
-            let repo = guard
-                .repositories
-                .iter_mut()
-                .find(|r| r.name == name)
-                .ok_or_else(|| CoreError::RepoNotFound(name.to_owned()))?;
+        let mut guard = self
+            .config
+            .write()
+            .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
+        let mut candidate = guard.clone();
+        let repo = candidate
+            .repositories
+            .iter_mut()
+            .find(|r| r.name == name)
+            .ok_or_else(|| CoreError::RepoNotFound(name.to_owned()))?;
 
-            if let Some(flag) = enabled {
-                repo.enabled = flag;
-            }
-            if let Some(new_tier) = tier {
-                repo.tier = new_tier;
-            }
-            if let Some(protect) = protect_env_files {
-                repo.protect_env_files = protect;
-            }
-            if let Some(approval) = require_approval {
-                repo.require_approval = approval;
-            }
-            let updated = repo.clone();
-            (updated, guard.clone())
-        };
-
-        self.persist(&snapshot)?;
+        if let Some(flag) = enabled {
+            repo.enabled = flag;
+        }
+        if let Some(new_tier) = tier {
+            repo.tier = new_tier;
+        }
+        if let Some(protect) = protect_env_files {
+            repo.protect_env_files = protect;
+        }
+        if let Some(approval) = require_approval {
+            repo.require_approval = approval;
+        }
+        let updated = repo.clone();
+        self.persist(&candidate)?;
+        *guard = candidate;
         Ok(updated)
     }
 
@@ -215,15 +209,15 @@ impl WorkspaceRegistry {
     ///
     /// Returns a persistence error if saving to disk fails.
     pub fn set_bearer_token(&self, token: String) -> CoreResult<()> {
-        let snapshot = {
-            let mut guard = self
-                .config
-                .write()
-                .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
-            guard.bearer_token = Some(token);
-            guard.clone()
-        };
-        self.persist(&snapshot)
+        let mut guard = self
+            .config
+            .write()
+            .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
+        let mut candidate = guard.clone();
+        candidate.bearer_token = Some(token);
+        self.persist(&candidate)?;
+        *guard = candidate;
+        Ok(())
     }
 
     /// Replaces the in-memory server, tunnel, and command policy settings and persists them.
@@ -237,17 +231,17 @@ impl WorkspaceRegistry {
         tunnel: TunnelConfig,
         commands: CommandPolicy,
     ) -> CoreResult<()> {
-        let snapshot = {
-            let mut guard = self
-                .config
-                .write()
-                .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
-            guard.server = server;
-            guard.tunnel = tunnel;
-            guard.commands = commands;
-            guard.clone()
-        };
-        self.persist(&snapshot)
+        let mut guard = self
+            .config
+            .write()
+            .map_err(|_| CoreError::RepoNotFound("registry lock poisoned".to_owned()))?;
+        let mut candidate = guard.clone();
+        candidate.server = server;
+        candidate.tunnel = tunnel;
+        candidate.commands = commands;
+        self.persist(&candidate)?;
+        *guard = candidate;
+        Ok(())
     }
 
     /// Returns the config file path if this registry is disk-backed.

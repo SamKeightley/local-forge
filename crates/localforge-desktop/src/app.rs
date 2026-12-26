@@ -500,14 +500,33 @@ impl LocalForgeApp {
             self.show_toast("Invalid MCP port number", Tone::Danger);
             return;
         };
+        if mcp_port == 0 {
+            self.show_toast("MCP port must be between 1 and 65535", Tone::Danger);
+            return;
+        }
         let Ok(dashboard_port) = self.settings.dashboard_port.trim().parse::<u16>() else {
             self.show_toast("Invalid Dashboard port number", Tone::Danger);
             return;
         };
+        if dashboard_port == 0 {
+            self.show_toast("Dashboard port must be between 1 and 65535", Tone::Danger);
+            return;
+        }
+        if self.settings.dashboard_enabled && mcp_port == dashboard_port {
+            self.show_toast(
+                "MCP port and Dashboard port must be different",
+                Tone::Danger,
+            );
+            return;
+        }
         let Ok(timeout_secs) = self.settings.timeout_secs.trim().parse::<u64>() else {
             self.show_toast("Invalid command timeout", Tone::Danger);
             return;
         };
+        if timeout_secs == 0 {
+            self.show_toast("Command timeout must be at least 1 second", Tone::Danger);
+            return;
+        }
 
         let existing = self.controller.snapshot().config.tunnel;
         let tunnel = TunnelConfig {
@@ -898,7 +917,7 @@ impl LocalForgeApp {
                                         .stroke(Stroke::new(1.0_f32, palette.border))
                                         .corner_radius(CornerRadius::same(radius::CONTROL))
                                         .min_size(vec2(full_w, 34.0));
-                                        let _ = ui.add(btn);
+                                        let _ = ui.add_enabled(false, btn);
                                     }
                                     BridgePhase::Stopped | BridgePhase::Error(_) => {
                                         let btn = egui::Button::new(
